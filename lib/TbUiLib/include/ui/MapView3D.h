@@ -53,6 +53,7 @@ public:
   ~MapView3D() override;
 
   const gl::PerspectiveCamera& perspectiveCamera() const;
+  gl::PerspectiveCamera& perspectiveCamera();
 
 private:
   void initializeCamera();

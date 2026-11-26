@@ -1,0 +1,1131 @@
+/*
+ Copyright (C) 2026 TrenchBroom contributors
+
+ This file is part of TrenchBroom.
+
+ TrenchBroom is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+
+ TrenchBroom is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with TrenchBroom.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include "ui/McpServer.h"
+
+#include <QApplication>
+#include <QBuffer>
+#include <QDebug>
+#include <QHttpServer>
+#include <QHttpServerRequest>
+#include <QHttpServerResponse>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTcpServer>
+#include <QUrl>
+
+#include "base/PreferenceManager.h"
+#include "gl/PerspectiveCamera.h"
+#include "mdl/Brush.h"
+#include "mdl/BrushFace.h"
+#include "mdl/BrushNode.h"
+#include "mdl/EditorContext.h"
+#include "mdl/Entity.h"
+#include "mdl/EntityDefinition.h"
+#include "mdl/EntityDefinitionManager.h"
+#include "mdl/EntityNode.h"
+#include "mdl/EntityNodeBase.h"
+#include "mdl/GameConfig.h"
+#include "mdl/GameInfo.h"
+#include "mdl/Map.h"
+#include "mdl/MapFormat.h"
+#include "mdl/Map_Brushes.h"
+#include "mdl/Map_Entities.h"
+#include "mdl/Map_Geometry.h"
+#include "mdl/Map_Nodes.h"
+#include "mdl/Map_Selection.h"
+#include "mdl/NodeQueries.h"
+#include "mdl/Selection.h"
+#include "mdl/Transaction.h"
+#include "mdl/UpdateBrushFaceAttributes.h"
+#include "mdl/WorldNode.h"
+#include "prefs/Preferences.h"
+#include "ui/AppController.h"
+#include "ui/GetVersion.h"
+#include "ui/MapDocument.h"
+#include "ui/MapView3D.h"
+#include "ui/MapWindow.h"
+#include "ui/MapWindowManager.h"
+#include "ui/QPathUtils.h"
+
+#include "kd/result.h"
+
+#include "vm/bbox.h"
+#include "vm/scalar.h"
+#include "vm/vec.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <exception>
+#include <functional>
+#include <optional>
+
+namespace tb::ui
+{
+namespace
+{
+
+using Args = QJsonObject;
+using StatusCode = QHttpServerResponse::StatusCode;
+
+constexpr auto SupportedProtocolVersions = std::array{
+  "2025-11-25",
+  "2025-06-18",
+};
+
+QString qs(const std::string& str)
+{
+  return QString::fromStdString(str);
+}
+
+// Tool results
+
+QJsonObject textResult(const QString& text, const bool isError = false)
+{
+  return {
+    {"content", QJsonArray{QJsonObject{{"type", "text"}, {"text", text}}}},
+    {"isError", isError},
+  };
+}
+
+QJsonObject errorResult(const QString& text)
+{
+  return textResult(text, true);
+}
+
+QJsonObject jsonResult(const QJsonObject& object)
+{
+  return textResult(
+    QString::fromUtf8(QJsonDocument{object}.toJson(QJsonDocument::Compact)));
+}
+
+QJsonObject boolResult(const bool success, const QString& failureMessage)
+{
+  return success ? textResult("ok") : errorResult(failureMessage);
+}
+
+// Conversions
+
+QJsonArray toJson(const vm::vec3d& v)
+{
+  return {v.x(), v.y(), v.z()};
+}
+
+QJsonObject toJson(const vm::bbox3d& bounds)
+{
+  return {{"min", toJson(bounds.min)}, {"max", toJson(bounds.max)}};
+}
+
+std::optional<vm::vec3d> toVec3(const QJsonValue& value)
+{
+  const auto array = value.toArray();
+  if (
+    array.size() != 3 || !array[0].isDouble() || !array[1].isDouble()
+    || !array[2].isDouble())
+  {
+    return std::nullopt;
+  }
+  return vm::vec3d{array[0].toDouble(), array[1].toDouble(), array[2].toDouble()};
+}
+
+std::optional<vm::bbox3d> toBBox(const QJsonValue& value)
+{
+  const auto min = toVec3(value["min"]);
+  const auto max = toVec3(value["max"]);
+  if (!min || !max)
+  {
+    return std::nullopt;
+  }
+  return vm::bbox3d{vm::min(*min, *max), vm::max(*min, *max)};
+}
+
+/** Reads the optional "within" filter. Returns false if it is present but malformed. */
+bool readWithin(const Args& args, std::optional<vm::bbox3d>& within)
+{
+  if (!args.contains("within"))
+  {
+    return true;
+  }
+  within = toBBox(args["within"]);
+  return within.has_value();
+}
+
+QJsonObject properties(const mdl::Entity& entity)
+{
+  auto result = QJsonObject{};
+  for (const auto& property : entity.properties())
+  {
+    result[qs(property.key())] = qs(property.value());
+  }
+  return result;
+}
+
+QJsonObject selectionInfo(const mdl::Map& map)
+{
+  const auto& selection = map.selection();
+  auto result = QJsonObject{
+    {"groups", qsizetype(selection.groups.size())},
+    {"entities", qsizetype(selection.entities.size())},
+    {"brushes", qsizetype(selection.brushes.size())},
+    {"patches", qsizetype(selection.patches.size())},
+    {"faces", qsizetype(selection.brushFaces.size())},
+  };
+  if (const auto& bounds = map.selectionBounds())
+  {
+    result["bounds"] = toJson(*bounds);
+  }
+  return result;
+}
+
+std::vector<mdl::EntityNode*> allEntityNodes(mdl::Map& map)
+{
+  auto result = std::vector<mdl::EntityNode*>{};
+  for (auto* node : mdl::collectDescendants(
+         std::vector<mdl::Node*>{&map.worldNode()},
+         [](const mdl::EntityNode&) { return true; }))
+  {
+    result.push_back(static_cast<mdl::EntityNode*>(node));
+  }
+  return result;
+}
+
+std::vector<mdl::BrushNode*> allBrushNodes(mdl::Map& map)
+{
+  auto result = std::vector<mdl::BrushNode*>{};
+  for (auto* node : mdl::collectDescendants(
+         std::vector<mdl::Node*>{&map.worldNode()},
+         [](const mdl::BrushNode&) { return true; }))
+  {
+    result.push_back(static_cast<mdl::BrushNode*>(node));
+  }
+  return result;
+}
+
+MapView3D* view3D(MapWindow& window)
+{
+  return window.findChild<MapView3D*>();
+}
+
+QJsonObject cameraInfo(const gl::Camera& camera)
+{
+  return {
+    {"position", toJson(vm::vec3d{camera.position()})},
+    {"direction", toJson(vm::vec3d{camera.direction()})},
+  };
+}
+
+std::optional<vm::vec3d> transformationCenter(const mdl::Map& map, const Args& args)
+{
+  if (args.contains("center"))
+  {
+    return toVec3(args["center"]);
+  }
+  if (const auto bounds = mdl::transformationBounds(map))
+  {
+    return bounds->center();
+  }
+  return std::nullopt;
+}
+
+// Tools
+
+struct Tool
+{
+  const char* name;
+  const char* description;
+  const char* inputSchema;
+  std::function<QJsonObject(MapWindow&, const Args&)> call;
+};
+
+const std::vector<Tool>& tools()
+{
+  static const auto tools = std::vector<Tool>{
+    {
+      "get_map_info",
+      "Returns the open map's path, game, format, world bounds, worldspawn properties, "
+      "object counts, current selection and undo state.",
+      R"({"type":"object","properties":{}})",
+      [](MapWindow& window, const Args&) {
+        auto& map = window.document().map();
+        const auto* undoName = map.undoCommandName();
+        const auto* redoName = map.redoCommandName();
+        return jsonResult({
+          {"path",
+           map.persistent() ? QJsonValue{pathAsQString(map.path())} : QJsonValue{}},
+          {"game", qs(map.gameInfo().gameConfig.name)},
+          {"format", qs(mdl::formatName(map.worldNode().mapFormat()))},
+          {"modified", map.modified()},
+          {"worldBounds", toJson(map.worldBounds())},
+          {"currentMaterial", qs(map.currentMaterialName())},
+          {"worldspawn", properties(map.worldNode().entity())},
+          {"entityCount", qsizetype(allEntityNodes(map).size())},
+          {"brushCount", qsizetype(allBrushNodes(map).size())},
+          {"camera",
+           view3D(window) ? QJsonValue{cameraInfo(view3D(window)->perspectiveCamera())}
+                          : QJsonValue{}},
+          {"selection", selectionInfo(map)},
+          {"undo", undoName ? QJsonValue{qs(*undoName)} : QJsonValue{}},
+          {"redo", redoName ? QJsonValue{qs(*redoName)} : QJsonValue{}},
+        });
+      },
+    },
+    {
+      "list_entities",
+      "Lists entities (not worldspawn) with classname, properties, bounds and whether "
+      "they are selected. Optionally filter by classname or by a box they intersect.",
+      R"({"type":"object","properties":{
+        "classname":{"type":"string","description":"Only list entities with this classname"},
+        "within":{"$ref":"#/$defs/box"},
+        "limit":{"type":"integer","description":"Maximum number of entities, default 100"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto classname = args["classname"].toString().toStdString();
+        const auto limit = args["limit"].toInt(100);
+        auto within = std::optional<vm::bbox3d>{};
+        if (!readWithin(args, within))
+        {
+          return errorResult("'within' must be {min:[x,y,z], max:[x,y,z]}");
+        }
+
+        auto entities = QJsonArray{};
+        auto total = 0;
+        for (const auto* node : allEntityNodes(map))
+        {
+          if (
+            (!classname.empty() && node->entity().classname() != classname)
+            || (within && !within->intersects(node->logicalBounds())))
+          {
+            continue;
+          }
+          if (total++ < limit)
+          {
+            entities.append(
+              QJsonObject{
+                {"classname", qs(node->entity().classname())},
+                {"properties", properties(node->entity())},
+                {"bounds", toJson(node->logicalBounds())},
+                {"brushes", qsizetype(node->childCount())},
+                {"selected", node->selected()},
+              });
+          }
+        }
+        return jsonResult({{"total", total}, {"entities", entities}});
+      },
+    },
+    {
+      "list_brushes",
+      "Lists brushes with their bounds, materials, owning entity (worldspawn for world "
+      "brushes) and whether they are selected. Optionally filter by a box they intersect "
+      "or by material.",
+      R"({"type":"object","properties":{
+        "within":{"$ref":"#/$defs/box"},
+        "material":{"type":"string","description":"Only brushes with a face using this material"},
+        "limit":{"type":"integer","description":"Maximum number of brushes, default 100"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto material = qs(args["material"].toString().toStdString());
+        const auto limit = args["limit"].toInt(100);
+        auto within = std::optional<vm::bbox3d>{};
+        if (!readWithin(args, within))
+        {
+          return errorResult("'within' must be {min:[x,y,z], max:[x,y,z]}");
+        }
+
+        auto brushes = QJsonArray{};
+        auto total = 0;
+        for (const auto* node : allBrushNodes(map))
+        {
+          if (within && !within->intersects(node->logicalBounds()))
+          {
+            continue;
+          }
+
+          auto materials = QStringList{};
+          for (const auto& face : node->brush().faces())
+          {
+            if (const auto name = qs(face.materialName()); !materials.contains(name))
+            {
+              materials.append(name);
+            }
+          }
+          if (!material.isEmpty() && !materials.contains(material))
+          {
+            continue;
+          }
+
+          if (total++ < limit)
+          {
+            const auto* entity = node->entity();
+            brushes.append(
+              QJsonObject{
+                {"bounds", toJson(node->logicalBounds())},
+                {"materials", QJsonArray::fromStringList(materials)},
+                {"faces", qsizetype(node->brush().faceCount())},
+                {"entity", entity ? qs(entity->entity().classname()) : QString{}},
+                {"selected", node->selected()},
+              });
+          }
+        }
+        return jsonResult({{"total", total}, {"brushes", brushes}});
+      },
+    },
+    {
+      "select",
+      "Changes the selection. Most editing tools act on the current selection. Mode "
+      "'bounds' selects every brush and point entity fully inside the given box.",
+      R"({"type":"object","required":["mode"],"properties":{
+        "mode":{"type":"string","enum":["all","none","invert","classname","material","bounds"]},
+        "value":{"type":"string","description":"Classname or material name for those modes"},
+        "bounds":{"$ref":"#/$defs/box"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto mode = args["mode"].toString();
+        const auto value = args["value"].toString().toStdString();
+
+        if (mode == "all")
+        {
+          mdl::selectAllNodes(map);
+        }
+        else if (mode == "none")
+        {
+          mdl::deselectAll(map);
+        }
+        else if (mode == "invert")
+        {
+          mdl::invertNodeSelection(map);
+        }
+        else if (mode == "classname" || mode == "material")
+        {
+          if (value.empty())
+          {
+            return errorResult("'value' is required for mode " + mode);
+          }
+          auto transaction = mdl::Transaction{map, "Select"};
+          mdl::deselectAll(map);
+          mode == "classname" ? mdl::selectEntitiesWithClassname(map, value)
+                              : mdl::selectBrushesWithMaterial(map, value);
+          transaction.commit();
+        }
+        else if (mode == "bounds")
+        {
+          const auto bounds = toBBox(args["bounds"]);
+          if (!bounds)
+          {
+            return errorResult("'bounds' must be {min:[x,y,z], max:[x,y,z]}");
+          }
+          const auto& editorContext = map.editorContext();
+          auto nodes = std::vector<mdl::Node*>{};
+          for (auto* node : allBrushNodes(map))
+          {
+            if (
+              bounds->contains(node->logicalBounds()) && editorContext.selectable(*node))
+            {
+              nodes.push_back(node);
+            }
+          }
+          for (auto* node : allEntityNodes(map))
+          {
+            if (
+              !node->hasChildren() && bounds->contains(node->logicalBounds())
+              && editorContext.selectable(*node))
+            {
+              nodes.push_back(node);
+            }
+          }
+          auto transaction = mdl::Transaction{map, "Select"};
+          mdl::deselectAll(map);
+          mdl::selectNodes(map, nodes);
+          transaction.commit();
+        }
+        else
+        {
+          return errorResult("Unknown mode: " + mode);
+        }
+        return jsonResult(selectionInfo(map));
+      },
+    },
+    {
+      "create_box_brush",
+      "Creates an axis-aligned box brush and selects it. Uses the current material "
+      "unless "
+      "one is given.",
+      R"({"type":"object","required":["min","max"],"properties":{
+        "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "material":{"type":"string"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto min = toVec3(args["min"]);
+        const auto max = toVec3(args["max"]);
+        if (
+          !min || !max || min->x() >= max->x() || min->y() >= max->y()
+          || min->z() >= max->z())
+        {
+          return errorResult(
+            "'min' and 'max' must be [x,y,z] with min < max on every axis");
+        }
+
+        auto points = std::vector<vm::vec3d>{};
+        for (size_t i = 0; i < 8; ++i)
+        {
+          points.emplace_back(
+            (i & 1) ? max->x() : min->x(),
+            (i & 2) ? max->y() : min->y(),
+            (i & 4) ? max->z() : min->z());
+        }
+
+        auto transaction = mdl::Transaction{map, "Create Brush"};
+        if (!mdl::createBrush(map, points))
+        {
+          transaction.cancel();
+          return errorResult("Could not create brush");
+        }
+        if (
+          args.contains("material")
+          && !mdl::setBrushFaceAttributes(
+            map, {.materialName = args["material"].toString().toStdString()}))
+        {
+          transaction.cancel();
+          return errorResult("Could not apply material");
+        }
+        transaction.commit();
+        return jsonResult(selectionInfo(map));
+      },
+    },
+    {
+      "create_entity",
+      "Creates an entity from the game's entity definitions. Point entities are placed "
+      "at "
+      "'origin'. Brush entities (e.g. func_door) are made from the selected brushes. The "
+      "new "
+      "entity is selected.",
+      R"({"type":"object","required":["classname"],"properties":{
+        "classname":{"type":"string"},
+        "origin":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "properties":{"type":"object","additionalProperties":{"type":"string"}}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto classname = args["classname"].toString().toStdString();
+        const auto* definition = map.entityDefinitionManager().definition(classname);
+        if (!definition)
+        {
+          return errorResult(
+            "No entity definition for '" + qs(classname)
+            + "'. Check the classname and that the game's entity definitions are "
+              "loaded.");
+        }
+
+        auto transaction = mdl::Transaction{map, "Create " + classname};
+        if (mdl::getType(*definition) == mdl::EntityDefinitionType::Point)
+        {
+          const auto origin = toVec3(args["origin"]);
+          if (!origin)
+          {
+            transaction.cancel();
+            return errorResult("Point entities need 'origin' as [x,y,z]");
+          }
+          if (!mdl::createPointEntity(map, *definition, *origin))
+          {
+            transaction.cancel();
+            return errorResult("Could not create entity");
+          }
+        }
+        else
+        {
+          if (!map.selection().hasOnlyBrushes())
+          {
+            transaction.cancel();
+            return errorResult("Select the brushes for this brush entity first");
+          }
+          if (!mdl::createBrushEntity(map, *definition))
+          {
+            transaction.cancel();
+            return errorResult("Could not create entity");
+          }
+        }
+
+        const auto props = args["properties"].toObject();
+        for (auto it = props.begin(); it != props.end(); ++it)
+        {
+          if (!mdl::setEntityProperty(
+                map, it.key().toStdString(), it->toString().toStdString()))
+          {
+            transaction.cancel();
+            return errorResult("Could not set property " + it.key());
+          }
+        }
+        transaction.commit();
+        return jsonResult(selectionInfo(map));
+      },
+    },
+    {
+      "set_entity_property",
+      "Sets a property on the selected entities, or on worldspawn if no entity is "
+      "selected. A null value removes the property.",
+      R"({"type":"object","required":["key","value"],"properties":{
+        "key":{"type":"string"},
+        "value":{"type":["string","null"]}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto key = args["key"].toString().toStdString();
+        if (key.empty() || !args.contains("value"))
+        {
+          return errorResult(
+            "'key' and 'value' are required (null removes the property)");
+        }
+        return boolResult(
+          args["value"].isNull()
+            ? mdl::removeEntityProperty(map, key)
+            : mdl::setEntityProperty(map, key, args["value"].toString().toStdString()),
+          "Could not change property");
+      },
+    },
+    {
+      "set_material",
+      "Applies a material (texture) to all faces of the selected brushes, or to the "
+      "selected faces.",
+      R"({"type":"object","required":["material"],"properties":{"material":{"type":"string"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        if (map.selection().allBrushFaces().empty())
+        {
+          return errorResult("Nothing selected");
+        }
+        return boolResult(
+          mdl::setBrushFaceAttributes(
+            map, {.materialName = args["material"].toString().toStdString()}),
+          "Could not set material");
+      },
+    },
+    {
+      "translate_selection",
+      "Moves the selection by a delta.",
+      R"({"type":"object","required":["delta"],"properties":{
+        "delta":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto delta = toVec3(args["delta"]);
+        if (!delta)
+        {
+          return errorResult("'delta' must be [x,y,z]");
+        }
+        return boolResult(
+          mdl::translateSelection(map, *delta), "Could not move selection");
+      },
+    },
+    {
+      "rotate_selection",
+      "Rotates the selection around an axis. The center defaults to the selection's "
+      "center.",
+      R"({"type":"object","required":["axis","degrees"],"properties":{
+        "axis":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"e.g. [0,0,1] for yaw"},
+        "degrees":{"type":"number"},
+        "center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto axis = toVec3(args["axis"]);
+        const auto center = transformationCenter(map, args);
+        if (!axis || vm::squared_length(*axis) == 0.0 || !center)
+        {
+          return errorResult(
+            "Need a non-zero 'axis' [x,y,z] and a selection or 'center'");
+        }
+        return boolResult(
+          mdl::rotateSelection(
+            map,
+            *center,
+            vm::normalize(*axis),
+            vm::to_radians(args["degrees"].toDouble())),
+          "Could not rotate selection");
+      },
+    },
+    {
+      "scale_selection",
+      "Scales the selection by per-axis factors. The center defaults to the selection's "
+      "center.",
+      R"({"type":"object","required":["factors"],"properties":{
+        "factors":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto factors = toVec3(args["factors"]);
+        const auto center = transformationCenter(map, args);
+        if (!factors || !center)
+        {
+          return errorResult("Need 'factors' [x,y,z] and a selection or 'center'");
+        }
+        return boolResult(
+          mdl::scaleSelection(map, *center, *factors), "Could not scale selection");
+      },
+    },
+    {
+      "duplicate_selection",
+      "Duplicates the selected objects in place and selects the copies.",
+      R"({"type":"object","properties":{}})",
+      [](MapWindow& window, const Args&) {
+        auto& map = window.document().map();
+        if (!map.selection().hasNodes())
+        {
+          return errorResult("Nothing selected");
+        }
+        mdl::duplicateSelectedNodes(map);
+        return jsonResult(selectionInfo(map));
+      },
+    },
+    {
+      "delete_selection",
+      "Deletes the selected objects.",
+      R"({"type":"object","properties":{}})",
+      [](MapWindow& window, const Args&) {
+        auto& map = window.document().map();
+        if (!map.selection().hasNodes())
+        {
+          return errorResult("Nothing selected");
+        }
+        mdl::removeSelectedNodes(map);
+        return textResult("ok");
+      },
+    },
+    {
+      "csg",
+      "Runs a CSG operation on the selected brushes. subtract: the selected brushes are "
+      "cut out of the brushes they touch. hollow: turns brushes into rooms with walls.",
+      R"({"type":"object","required":["operation"],"properties":{
+        "operation":{"type":"string","enum":["merge","subtract","intersect","hollow"]}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto operation = args["operation"].toString();
+        const auto success = operation == "merge"       ? mdl::csgConvexMerge(map)
+                             : operation == "subtract"  ? mdl::csgSubtract(map)
+                             : operation == "intersect" ? mdl::csgIntersect(map)
+                             : operation == "hollow"    ? mdl::csgHollow(map)
+                                                        : false;
+        return boolResult(success, "CSG " + operation + " failed");
+      },
+    },
+    {
+      "undo",
+      "Undoes the last change.",
+      R"({"type":"object","properties":{}})",
+      [](MapWindow& window, const Args&) {
+        auto& map = window.document().map();
+        const auto* name = map.undoCommandName();
+        if (!name)
+        {
+          return errorResult("Nothing to undo");
+        }
+        const auto undone = qs(*name);
+        map.undoCommand();
+        return textResult("Undid " + undone);
+      },
+    },
+    {
+      "redo",
+      "Redoes the last undone change.",
+      R"({"type":"object","properties":{}})",
+      [](MapWindow& window, const Args&) {
+        auto& map = window.document().map();
+        const auto* name = map.redoCommandName();
+        if (!name)
+        {
+          return errorResult("Nothing to redo");
+        }
+        const auto redone = qs(*name);
+        map.redoCommand();
+        return textResult("Redid " + redone);
+      },
+    },
+    {
+      "save",
+      "Saves the map. 'path' is required if the map has never been saved. 'path' must be "
+      "an absolute .map path and must not overwrite a file other than the map's own.",
+      R"({"type":"object","properties":{"path":{"type":"string"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto path = args["path"].toString();
+        if (path.isEmpty() && !map.persistent())
+        {
+          return errorResult("The map has no file yet; pass 'path'");
+        }
+
+        // the path comes from a remote client, so never let it clobber unrelated files
+        if (!path.isEmpty())
+        {
+          const auto target = pathFromQString(path);
+          if (!target.is_absolute() || !path.endsWith(".map", Qt::CaseInsensitive))
+          {
+            return errorResult("'path' must be an absolute path ending in .map");
+          }
+          auto ec = std::error_code{};
+          if (
+            std::filesystem::exists(target, ec)
+            && !(map.persistent() && std::filesystem::equivalent(target, map.path(), ec)))
+          {
+            return errorResult(
+              "Refusing to overwrite existing file " + path
+              + "; choose a new path or save without 'path'");
+          }
+        }
+
+        auto error = std::string{};
+        const auto success =
+          (path.isEmpty() ? map.save() : map.saveAs(pathFromQString(path)))
+          | kdl::if_error([&](const auto& e) { error = e.msg; }) | kdl::is_success();
+        return success ? textResult("Saved " + pathAsQString(map.path()))
+                       : errorResult("Could not save: " + qs(error));
+      },
+    },
+    {
+      "set_camera",
+      "Moves the 3D view's camera. Give 'position' and/or 'target' (a point to look at), "
+      "or set 'focus_selection' to frame the selection. Returns the new camera.",
+      R"({"type":"object","properties":{
+        "position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "target":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "focus_selection":{"type":"boolean"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto* view = view3D(window);
+        if (!view)
+        {
+          return errorResult("There is no 3D view");
+        }
+        auto& camera = view->perspectiveCamera();
+
+        if (args["focus_selection"].toBool())
+        {
+          if (!window.document().map().selection().hasNodes())
+          {
+            return errorResult("Nothing selected");
+          }
+          static_cast<MapView&>(*view).focusCameraOnSelection(false);
+          return jsonResult(cameraInfo(camera));
+        }
+
+        const auto position = args.contains("position")
+                                ? toVec3(args["position"])
+                                : std::optional{vm::vec3d{camera.position()}};
+        const auto target =
+          args.contains("target") ? toVec3(args["target"]) : std::nullopt;
+        if (!position || (args.contains("target") && !target))
+        {
+          return errorResult("'position' and 'target' must be [x,y,z]");
+        }
+        if (target && vm::squared_length(*target - *position) == 0.0)
+        {
+          return errorResult("'target' must differ from the camera position");
+        }
+
+        camera.moveTo(vm::vec3f{*position});
+        if (target)
+        {
+          // looking straight up or down needs a different up vector
+          const auto direction = vm::normalize(*target - *position);
+          const auto up =
+            std::abs(direction.z()) > 0.99 ? vm::vec3f{0, 1, 0} : vm::vec3f{0, 0, 1};
+          camera.lookAt(vm::vec3f{*target}, up);
+        }
+        return jsonResult(cameraInfo(camera));
+      },
+    },
+    {
+      "screenshot",
+      "Returns a PNG of the 3D view, to check the result of changes.",
+      R"({"type":"object","properties":{}})",
+      [](MapWindow& window, const Args&) {
+        auto* view = window.findChild<MapView3D*>();
+        if (!view || !view->isVisible())
+        {
+          return errorResult("The 3D view is not visible");
+        }
+
+        auto png = QByteArray{};
+        auto buffer = QBuffer{&png};
+        buffer.open(QIODevice::WriteOnly);
+        view->grabFramebuffer().save(&buffer, "PNG");
+        return QJsonObject{
+          {"content",
+           QJsonArray{QJsonObject{
+             {"type", "image"},
+             {"data", QString::fromLatin1(png.toBase64())},
+             {"mimeType", "image/png"},
+           }}},
+        };
+      },
+    },
+  };
+  return tools;
+}
+
+/** Adds the "box" definition that schemas reference as #/$defs/box. */
+QJsonObject withBoxDef(QJsonObject schema)
+{
+  static const auto vec3 = QJsonObject{
+    {"type", "array"},
+    {"items", QJsonObject{{"type", "number"}}},
+    {"minItems", 3},
+    {"maxItems", 3},
+  };
+  schema["$defs"] = QJsonObject{
+    {"box",
+     QJsonObject{
+       {"type", "object"},
+       {"required", QJsonArray{"min", "max"}},
+       {"properties", QJsonObject{{"min", vec3}, {"max", vec3}}},
+     }},
+  };
+  return schema;
+}
+
+QJsonArray toolList()
+{
+  auto result = QJsonArray{};
+  for (const auto& tool : tools())
+  {
+    result.append(
+      QJsonObject{
+        {"name", tool.name},
+        {"description", tool.description},
+        {"inputSchema", withBoxDef(QJsonDocument::fromJson(tool.inputSchema).object())},
+      });
+  }
+  return result;
+}
+
+QJsonObject callTool(AppController& appController, const QJsonObject& params)
+{
+  const auto name = params["name"].toString();
+  const auto it =
+    std::ranges::find_if(tools(), [&](const auto& tool) { return name == tool.name; });
+  if (it == tools().end())
+  {
+    return errorResult("Unknown tool: " + name);
+  }
+
+  auto* window = appController.mapWindowManager().topMapWindow();
+  if (!window)
+  {
+    return errorResult("No map is open in TrenchBroom");
+  }
+
+  // Requests are handled from the event loop, which also runs while the user drags with a
+  // tool (an open transaction) or a modal dialog is up. Editing then would nest into the
+  // user's transaction (and be lost if it is cancelled) or trip undo's preconditions.
+  static const auto readOnlyTools = QStringList{
+    "get_map_info", "list_entities", "list_brushes", "set_camera", "screenshot"};
+  if (
+    !readOnlyTools.contains(name)
+    && (window->document().map().isTransactionActive() || QApplication::activeModalWidget()))
+  {
+    return errorResult(
+      "TrenchBroom is busy (the user is dragging or a dialog is open); try again "
+      "shortly");
+  }
+
+  try
+  {
+    return it->call(*window, params["arguments"].toObject());
+  }
+  catch (const std::exception& e)
+  {
+    return errorResult(QString{"Tool failed: "} + e.what());
+  }
+}
+
+// JSON-RPC
+
+QHttpServerResponse rpcResult(const QJsonValue& id, const QJsonObject& result)
+{
+  return QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"result", result}};
+}
+
+QHttpServerResponse rpcError(
+  const QJsonValue& id,
+  const int code,
+  const QString& message,
+  const StatusCode status = StatusCode::Ok)
+{
+  return {
+    QJsonObject{
+      {"jsonrpc", "2.0"},
+      {"id", id},
+      {"error", QJsonObject{{"code", code}, {"message", message}}},
+    },
+    status};
+}
+
+/**
+ * Browsers always send Origin, so this rejects web pages trying to reach the server via
+ * DNS rebinding. Non-browser clients such as Claude Code send no Origin.
+ */
+bool isAllowedOrigin(const QByteArray& origin)
+{
+  if (origin.isEmpty())
+  {
+    return true;
+  }
+  const auto host = QUrl{QString::fromUtf8(origin)}.host();
+  return host == "localhost" || host == "127.0.0.1" || host == "::1";
+}
+
+} // namespace
+
+McpServer::McpServer(AppController& appController, QObject* parent)
+  : QObject{parent}
+  , m_appController{appController}
+{
+  m_notifierConnection +=
+    PreferenceManager::instance().preferenceDidChangeNotifier.connect(
+      [&](const std::filesystem::path& path) {
+        if (
+          path == Preferences::McpServerEnabled.path
+          || path == Preferences::McpServerPort.path)
+        {
+          updateFromPreferences();
+        }
+      });
+  updateFromPreferences();
+}
+
+void McpServer::updateFromPreferences()
+{
+  const auto enabled = pref(Preferences::McpServerEnabled);
+  const auto port = pref(Preferences::McpServerPort);
+
+  if (m_httpServer && (!enabled || port != m_port))
+  {
+    delete m_httpServer;
+    m_httpServer = nullptr;
+  }
+  if (!enabled)
+  {
+    setStatus(tr("Off"));
+    return;
+  }
+  if (m_httpServer)
+  {
+    return;
+  }
+
+  if (port < 1 || port > 65535)
+  {
+    setStatus(tr("Invalid port %1").arg(port));
+    return;
+  }
+
+  auto* httpServer = new QHttpServer{this};
+  httpServer->route(
+    "/mcp", QHttpServerRequest::Method::Post, [&](const QHttpServerRequest& request) {
+      return handleRequest(request);
+    });
+  httpServer->route(
+    "/mcp", QHttpServerRequest::Method::Get | QHttpServerRequest::Method::Delete, [] {
+      return QHttpServerResponse{StatusCode::MethodNotAllowed};
+    });
+
+  auto* tcpServer = new QTcpServer{httpServer};
+  if (
+    !tcpServer->listen(QHostAddress::LocalHost, quint16(port))
+    || !httpServer->bind(tcpServer))
+  {
+    const auto error = tcpServer->errorString();
+    qWarning() << "MCP server could not listen on port" << port << ":" << error;
+    delete httpServer;
+    setStatus(tr("Could not listen on port %1: %2").arg(port).arg(error));
+    return;
+  }
+
+  m_httpServer = httpServer;
+  m_port = port;
+  setStatus(tr("Listening on http://127.0.0.1:%1/mcp").arg(port));
+}
+
+const QString& McpServer::status() const
+{
+  return m_status;
+}
+
+void McpServer::setStatus(QString status)
+{
+  if (status != m_status)
+  {
+    m_status = std::move(status);
+    emit statusChanged();
+  }
+}
+
+QHttpServerResponse McpServer::handleRequest(const QHttpServerRequest& request)
+{
+  if (!isAllowedOrigin(request.value("Origin")))
+  {
+    return StatusCode::Forbidden;
+  }
+
+  auto parseError = QJsonParseError{};
+  const auto document = QJsonDocument::fromJson(request.body(), &parseError);
+  if (parseError.error != QJsonParseError::NoError || !document.isObject())
+  {
+    return rpcError(QJsonValue{}, -32700, "Parse error", StatusCode::BadRequest);
+  }
+
+  const auto message = document.object();
+  if (!message.contains("id") || !message.contains("method"))
+  {
+    // notifications and responses need no reply
+    return StatusCode::Accepted;
+  }
+
+  const auto id = message["id"];
+  const auto method = message["method"].toString();
+  const auto params = message["params"].toObject();
+
+  if (method == "initialize")
+  {
+    const auto requested = params["protocolVersion"].toString();
+    const auto supported = std::ranges::any_of(
+      SupportedProtocolVersions,
+      [&](const auto* version) { return requested == version; });
+    return rpcResult(
+      id,
+      {
+        {"protocolVersion",
+         supported ? requested : QString{SupportedProtocolVersions.front()}},
+        {"capabilities", QJsonObject{{"tools", QJsonObject{}}}},
+        {"serverInfo",
+         QJsonObject{{"name", "TrenchBroom"}, {"version", getBuildVersion()}}},
+      });
+  }
+  if (method == "ping")
+  {
+    return rpcResult(id, {});
+  }
+  if (method == "tools/list")
+  {
+    return rpcResult(id, {{"tools", toolList()}});
+  }
+  if (method == "tools/call")
+  {
+    return rpcResult(id, callTool(m_appController, params));
+  }
+  return rpcError(id, -32601, "Method not found: " + method);
+}
+
+} // namespace tb::ui

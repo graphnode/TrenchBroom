@@ -63,6 +63,7 @@ namespace ui
 class AboutDialog;
 class ActionManager;
 class MapWindowManager;
+class McpServer;
 class RecentDocuments;
 class WelcomeWindow;
 
@@ -88,6 +89,7 @@ private:
 
   MapWindowManager* m_mapWindowManager = nullptr;
   RecentDocuments* m_recentDocuments = nullptr;
+  McpServer* m_mcpServer = nullptr;
   std::unique_ptr<ActionManager> m_actionManager;
   std::unique_ptr<WelcomeWindow> m_welcomeWindow;
   std::unique_ptr<AboutDialog> m_aboutDialog;
@@ -115,6 +117,8 @@ public:
   upd::Updater& updater();
 
   MapWindowManager& mapWindowManager();
+
+  McpServer& mcpServer();
 
   const RecentDocuments& recentDocuments() const;
   RecentDocuments& recentDocuments();

@@ -52,6 +52,7 @@
 #include "ui/MapDocument.h"
 #include "ui/MapWindow.h"
 #include "ui/MapWindowManager.h"
+#include "ui/McpServer.h"
 #include "ui/PreferenceDialog.h"
 #include "ui/QPathUtils.h"
 #include "ui/RecentDocuments.h"
@@ -228,6 +229,7 @@ AppController::AppController(
   , m_updater{new upd::Updater{*m_httpClient, makeUpdateConfig(), this}}
   , m_mapWindowManager{createMapWindowManager(*this)}
   , m_recentDocuments{createRecentDocuments(this)}
+  , m_mcpServer{new McpServer{*this, this}}
   , m_actionManager{std::make_unique<ActionManager>()}
   , m_welcomeWindow{std::make_unique<WelcomeWindow>(*this)}
   , m_aboutDialog{std::make_unique<AboutDialog>(*this)}
@@ -285,6 +287,11 @@ mdl::GameManager& AppController::gameManager()
 upd::Updater& AppController::updater()
 {
   return *m_updater;
+}
+
+McpServer& AppController::mcpServer()
+{
+  return *m_mcpServer;
 }
 
 MapWindowManager& AppController::mapWindowManager()

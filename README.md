@@ -12,6 +12,43 @@ TrenchBroom is a modern cross-platform level editor for Quake-engine based games
 - Video Tutorial Series:  https://www.youtube.com/playlist?list=PLgDKRPte5Y0AZ_K_PZbWbgBAEt5xf74aE
 - Manual:    https://trenchbroom.github.io/manual/latest
 
+## About this fork: built-in MCP server
+
+This fork adds a [Model Context Protocol](https://modelcontextprotocol.io) server inside TrenchBroom, so AI agents such as Claude Code, Codex or Gemini CLI can inspect and edit the open map. Everything else is upstream TrenchBroom.
+
+### Enabling it
+
+Open **Preferences → MCP** and check **Enable MCP server**. The setting is saved, and the server starts and stops immediately. It listens on `http://127.0.0.1:6767/mcp` by default; the port can be changed in the same tab. Then connect your agent:
+
+```sh
+claude mcp add --transport http trenchbroom http://127.0.0.1:6767/mcp
+codex mcp add trenchbroom --url http://127.0.0.1:6767/mcp
+gemini mcp add --transport http trenchbroom http://127.0.0.1:6767/mcp
+```
+
+Other clients, such as Cursor, accept `{"mcpServers": {"trenchbroom": {"url": "http://127.0.0.1:6767/mcp"}}}` in their `mcp.json`.
+
+### Tools
+
+The tools act on the map in the front window. Each call is a single step in the undo history, so you can undo anything the agent did.
+
+| Area | Tools |
+|---|---|
+| Inspect | `get_map_info`, `list_entities`, `list_brushes` (filter by box or material) |
+| Select | `select` (all, none, invert, classname, material, everything inside a box) |
+| Create | `create_box_brush`, `create_entity` (point entities at an origin, brush entities from the selected brushes) |
+| Edit | `set_entity_property`, `set_material`, `translate_selection`, `rotate_selection`, `scale_selection`, `duplicate_selection`, `delete_selection`, `csg` (merge, subtract, intersect, hollow) |
+| View | `set_camera` (position, look-at target, or frame the selection), `screenshot` (PNG of the 3D view) |
+| File | `undo`, `redo`, `save` |
+
+### Security
+
+The server is off by default and only accepts connections from this computer. It rejects requests from web pages by checking the `Origin` header. There is no authentication, so while the server is on, any local program can control the editor. `save` only writes absolute `.map` paths and never overwrites a file other than the map's own.
+
+### Building
+
+This fork also needs the Qt **HttpServer** module, in addition to what [BUILD.md](BUILD.md) lists. With the official Qt installer, select *Qt HTTP Server* under Additional Libraries. Without a Qt account, you can install it with [aqtinstall](https://github.com/miurahr/aqtinstall), for example `aqt install-qt windows desktop 6.10.3 win64_msvc2022_64 -m qthttpserver qtwebsockets`.
+
 ## Features
 * **General**
   - Full support for editing in 3D and in up to three 2D views

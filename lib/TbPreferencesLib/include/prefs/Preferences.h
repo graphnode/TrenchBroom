@@ -43,6 +43,9 @@ inline auto EnableDraftReleaseUpdates = Preference<bool>{
 inline auto IncludeDraftReleaseUpdates = Preference<bool>{
   "updater/Include draft releases", false, PreferencePersistencePolicy::Transient};
 
+inline auto McpServerEnabled = Preference<bool>{"MCP/Enabled", false};
+inline auto McpServerPort = Preference<int>{"MCP/Port", 6767};
+
 inline auto MapViewLayout = Preference<int>{"Views/Map view layout", 0};
 
 inline const auto SystemTheme = std::string{"System"};

@@ -115,6 +115,8 @@ target_sources(TbUiLib
     ${CMAKE_CURRENT_SOURCE_DIR}/src/MaterialBrowserView.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/MaterialCollectionEditor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/MiniToolBarLayout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/McpPreferencePane.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/McpServer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ModEditor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/MousePreferencePane.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/MultiCompletionLineEdit.cpp
@@ -302,6 +304,8 @@ target_sources(TbUiLib
     ${CMAKE_CURRENT_SOURCE_DIR}/include/ui/MaterialBrowserView.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/ui/MaterialCollectionEditor.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/ui/MiniToolBarLayout.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/ui/McpPreferencePane.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/ui/McpServer.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/ui/ModEditor.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/ui/MousePreferencePane.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/ui/MultiCompletionLineEdit.h
@@ -381,6 +385,7 @@ target_link_libraries(TbUiLib
     PrecompileStdHeaders
     cpptrace::cpptrace
     ctre::ctre
+    Qt6::HttpServer
     Qt6::Svg
     TbQlLib
     TbVersionLib

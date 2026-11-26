@@ -395,6 +395,28 @@ TEST_CASE("Map_Commands")
 
     CHECK_THROWS_AS(map.throwExceptionDuringCommand(), std::exception);
   }
+
+  SECTION("isTransactionActive")
+  {
+    auto fixture = MapFixture{};
+    auto& map = fixture.create();
+
+    CHECK_FALSE(map.isTransactionActive());
+
+    map.startTransaction("outer", TransactionScope::Oneshot);
+    CHECK(map.isTransactionActive());
+
+    map.startTransaction("inner", TransactionScope::Oneshot);
+    map.commitTransaction();
+    CHECK(map.isTransactionActive());
+
+    map.commitTransaction();
+    CHECK_FALSE(map.isTransactionActive());
+
+    map.startTransaction("cancelled", TransactionScope::Oneshot);
+    map.cancelTransaction();
+    CHECK_FALSE(map.isTransactionActive());
+  }
 }
 
 } // namespace tb::mdl

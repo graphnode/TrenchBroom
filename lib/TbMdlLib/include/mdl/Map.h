@@ -389,6 +389,7 @@ public: // command processing
   void rollbackTransaction();
   bool commitTransaction();
   void cancelTransaction();
+  bool isTransactionActive() const;
 
   bool isCurrentDocumentStateObservable() const;
 

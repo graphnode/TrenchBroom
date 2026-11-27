@@ -59,6 +59,7 @@
 #include "mdl/Map_Brushes.h"
 #include "mdl/Map_Entities.h"
 #include "mdl/Map_Geometry.h"
+#include "mdl/Map_Groups.h"
 #include "mdl/Map_Nodes.h"
 #include "mdl/Map_Selection.h"
 #include "mdl/NodeQueries.h"
@@ -676,12 +677,21 @@ const std::vector<Tool>& tools()
     {
       "get_map_info",
       "Returns the open map's path, game, format, world bounds, worldspawn properties, "
-      "object counts, current selection and undo state.",
+      "object counts, groups, current selection and undo state.",
       R"({"type":"object","properties":{}})",
       [](MapWindow& window, const Args&) {
         auto& map = window.document().map();
         const auto* undoName = map.undoCommandName();
         const auto* redoName = map.redoCommandName();
+        auto groups = QJsonArray{};
+        for (const auto* group : allGroupNodes(map))
+        {
+          groups.append(
+            QJsonObject{
+              {"name", qs(group->group().name())},
+              {"bounds", toJson(group->logicalBounds())},
+            });
+        }
         return jsonResult({
           {"path",
            map.persistent() ? QJsonValue{pathAsQString(map.path())} : QJsonValue{}},
@@ -696,6 +706,7 @@ const std::vector<Tool>& tools()
           {"camera",
            view3D(window) ? QJsonValue{cameraInfo(view3D(window)->perspectiveCamera())}
                           : QJsonValue{}},
+          {"groups", groups},
           {"selection", selectionInfo(map)},
           {"undo", undoName ? QJsonValue{qs(*undoName)} : QJsonValue{}},
           {"redo", redoName ? QJsonValue{qs(*redoName)} : QJsonValue{}},
@@ -808,10 +819,11 @@ const std::vector<Tool>& tools()
     {
       "select",
       "Changes the selection. Most editing tools act on the current selection. Mode "
-      "'bounds' selects every brush and point entity fully inside the given box.",
+      "'bounds' selects every brush and point entity fully inside the given box; mode "
+      "'group' selects the groups with the given name.",
       R"({"type":"object","required":["mode"],"properties":{
-        "mode":{"type":"string","enum":["all","none","invert","classname","material","bounds"]},
-        "value":{"type":"string","description":"Classname or material name for those modes"},
+        "mode":{"type":"string","enum":["all","none","invert","classname","material","bounds","group"]},
+        "value":{"type":"string","description":"Classname, material or group name for those modes"},
         "bounds":{"$ref":"#/$defs/box"}}})",
       [](MapWindow& window, const Args& args) {
         auto& map = window.document().map();
@@ -867,6 +879,25 @@ const std::vector<Tool>& tools()
             {
               nodes.push_back(node);
             }
+          }
+          auto transaction = mdl::Transaction{map, "Select"};
+          mdl::deselectAll(map);
+          mdl::selectNodes(map, nodes);
+          transaction.commit();
+        }
+        else if (mode == "group")
+        {
+          auto nodes = std::vector<mdl::Node*>{};
+          for (auto* group : allGroupNodes(map))
+          {
+            if (group->group().name() == value && map.editorContext().selectable(*group))
+            {
+              nodes.push_back(group);
+            }
+          }
+          if (nodes.empty())
+          {
+            return errorResult("No selectable group named '" + qs(value) + "'");
           }
           auto transaction = mdl::Transaction{map, "Select"};
           mdl::deselectAll(map);
@@ -1411,6 +1442,82 @@ const std::vector<Tool>& tools()
         return jsonResult({{"total", total}, {"definitions", definitions}});
       },
       Kind::ReadOnly,
+    },
+    {
+      "group_selection",
+      "Groups the selected objects under a name. Groups are saved in the map and label "
+      "parts such as rooms; select one with select mode 'group'. Clicking a group "
+      "selects all of it; use open_group to select single brushes inside.",
+      R"({"type":"object","required":["name"],"properties":{"name":{"type":"string"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto name = args["name"].toString();
+        if (name.isEmpty() || !map.selection().hasNodes())
+        {
+          return errorResult("Need a 'name' and a selection");
+        }
+        return mdl::groupSelectedNodes(map, name.toStdString())
+                 ? jsonResult(selectionInfo(map))
+                 : errorResult("Could not group the selection");
+      },
+      Kind::Additive,
+    },
+    {
+      "ungroup_selection",
+      "Dissolves the selected groups, keeping their contents.",
+      R"({"type":"object","properties":{}})",
+      [](MapWindow& window, const Args&) {
+        auto& map = window.document().map();
+        if (!map.selection().hasGroups())
+        {
+          return errorResult("No groups selected");
+        }
+        mdl::ungroupSelectedNodes(map);
+        return jsonResult(selectionInfo(map));
+      },
+    },
+    {
+      "open_group",
+      "Opens a group by name so that select can pick single brushes and entities inside "
+      "it. Only the open group's contents can be selected until close_group.",
+      R"({"type":"object","required":["name"],"properties":{"name":{"type":"string"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto name = args["name"].toString().toStdString();
+        const auto groups = allGroupNodes(map);
+        const auto it = std::ranges::find_if(
+          groups, [&](const auto* group) { return group->group().name() == name; });
+        if (it == groups.end())
+        {
+          return errorResult("No group named '" + qs(name) + "'");
+        }
+        // groups open one level at a time, starting outside any open group
+        if ((*it)->containingGroup() != map.editorContext().currentGroup())
+        {
+          return errorResult(
+            "'" + qs(name)
+            + "' is not directly inside the open group (or the top level if none is "
+              "open); close or open groups to get there first");
+        }
+        mdl::openGroup(map, **it);
+        return textResult("ok");
+      },
+      Kind::Additive,
+    },
+    {
+      "close_group",
+      "Closes the open group.",
+      R"({"type":"object","properties":{}})",
+      [](MapWindow& window, const Args&) {
+        auto& map = window.document().map();
+        if (!map.editorContext().currentGroup())
+        {
+          return errorResult("No group is open");
+        }
+        mdl::closeGroup(map);
+        return textResult("ok");
+      },
+      Kind::Additive,
     },
   };
   return tools;

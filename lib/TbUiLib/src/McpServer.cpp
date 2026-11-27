@@ -440,6 +440,15 @@ std::vector<mdl::Brush> subtractBrushes(
   {
     if (auto b = unwrap(std::move(fragment), errors))
     {
+      // a face where a cutter is flush with the brush gets the cutter's material, but
+      // it is part of the brush's own face and keeps that face's look
+      for (auto& face : b->faces())
+      {
+        if (const auto original = brush.findFace(face.boundary()))
+        {
+          face.copyAttributes(brush.face(*original));
+        }
+      }
       result.push_back(std::move(*b));
     }
   }

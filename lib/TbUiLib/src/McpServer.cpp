@@ -1215,11 +1215,13 @@ const std::vector<Tool>& tools()
     {
       "list_brushes",
       "Lists brushes with their bounds, materials, owning entity (worldspawn for world "
-      "brushes) and whether they are selected. Optionally filter by a box they intersect "
-      "or by material.",
+      "brushes), group and whether they are selected. Optionally filter by a box they "
+      "intersect or by material. 'detail' adds each face's outward normal, material "
+      "and vertices, for exact shapes.",
       R"({"type":"object","properties":{
         "within":{"$ref":"#/$defs/box"},
         "material":{"type":"string","description":"Only brushes with a face using this material"},
+        "detail":{"type":"boolean","description":"Include the faces"},
         "limit":{"type":"integer","description":"Maximum number of brushes, default 100"}}})",
       [](MapWindow& window, const Args& args) {
         auto& map = window.document().map();
@@ -1256,14 +1258,37 @@ const std::vector<Tool>& tools()
           if (total++ < limit)
           {
             const auto* entity = node->entity();
-            brushes.append(
-              QJsonObject{
-                {"bounds", toJson(node->logicalBounds())},
-                {"materials", QJsonArray::fromStringList(materials)},
-                {"faces", qsizetype(node->brush().faceCount())},
-                {"entity", entity ? qs(entity->entity().classname()) : QString{}},
-                {"selected", node->selected()},
-              });
+            auto brush = QJsonObject{
+              {"bounds", toJson(node->logicalBounds())},
+              {"materials", QJsonArray::fromStringList(materials)},
+              {"faces", qsizetype(node->brush().faceCount())},
+              {"entity", entity ? qs(entity->entity().classname()) : QString{}},
+              {"selected", node->selected()},
+            };
+            if (const auto* group = node->containingGroup())
+            {
+              brush["group"] = qs(group->group().name());
+            }
+            if (args["detail"].toBool())
+            {
+              auto faces = QJsonArray{};
+              for (const auto& face : node->brush().faces())
+              {
+                auto vertices = QJsonArray{};
+                for (const auto& vertex : face.vertexPositions())
+                {
+                  vertices.append(toJson(vertex));
+                }
+                faces.append(
+                  QJsonObject{
+                    {"normal", toJson(face.normal())},
+                    {"material", qs(face.materialName())},
+                    {"vertices", vertices},
+                  });
+              }
+              brush["faces"] = faces;
+            }
+            brushes.append(brush);
           }
         }
         return jsonResult({{"total", total}, {"brushes", brushes}});

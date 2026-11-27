@@ -1486,16 +1486,28 @@ const std::vector<Tool>& tools()
     {
       "csg",
       "Runs a CSG operation on the selected brushes. subtract: the selected brushes are "
-      "cut out of the brushes they touch. hollow: turns brushes into rooms with walls.",
+      "cut out of the brushes they touch. hollow: turns brushes into rooms with walls "
+      "'thickness' thick (default: the grid size). To build rooms, build_voids is "
+      "usually better.",
       R"({"type":"object","required":["operation"],"properties":{
-        "operation":{"type":"string","enum":["merge","subtract","intersect","hollow"]}}})",
+        "operation":{"type":"string","enum":["merge","subtract","intersect","hollow"]},
+        "thickness":{"type":"number","description":"Wall thickness for hollow"}}})",
       [](MapWindow& window, const Args& args) {
         auto& map = window.document().map();
         const auto operation = args["operation"].toString();
+        if (args.contains("thickness") && args["thickness"].toDouble() <= 0)
+        {
+          return errorResult("'thickness' must be positive");
+        }
+        const auto hollow = [&] {
+          return args.contains("thickness")
+                   ? mdl::csgHollow(map, args["thickness"].toDouble())
+                   : mdl::csgHollow(map);
+        };
         const auto success = operation == "merge"       ? mdl::csgConvexMerge(map)
                              : operation == "subtract"  ? mdl::csgSubtract(map)
                              : operation == "intersect" ? mdl::csgIntersect(map)
-                             : operation == "hollow"    ? mdl::csgHollow(map)
+                             : operation == "hollow"    ? hollow()
                                                         : false;
         return boolResult(success, "CSG " + operation + " failed");
       },

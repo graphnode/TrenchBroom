@@ -22,6 +22,7 @@
 #include <QApplication>
 #include <QBuffer>
 #include <QDebug>
+#include <QFontMetricsF>
 #include <QHttpServer>
 #include <QHttpServerRequest>
 #include <QHttpServerResponse>
@@ -29,6 +30,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPolygonF>
 #include <QTcpServer>
 #include <QUrl>
 
@@ -45,6 +49,8 @@
 #include "mdl/EntityNodeBase.h"
 #include "mdl/GameConfig.h"
 #include "mdl/GameInfo.h"
+#include "mdl/Group.h"
+#include "mdl/GroupNode.h"
 #include "mdl/Map.h"
 #include "mdl/MapFormat.h"
 #include "mdl/Map_Brushes.h"
@@ -244,6 +250,323 @@ std::optional<vm::vec3d> transformationCenter(const mdl::Map& map, const Args& a
     return bounds->center();
   }
   return std::nullopt;
+}
+
+QJsonObject imageContent(const QImage& image)
+{
+  auto png = QByteArray{};
+  auto buffer = QBuffer{&png};
+  buffer.open(QIODevice::WriteOnly);
+  image.save(&buffer, "PNG");
+  return {
+    {"type", "image"},
+    {"data", QString::fromLatin1(png.toBase64())},
+    {"mimeType", "image/png"},
+  };
+}
+
+QJsonObject jsonContent(const QJsonObject& object)
+{
+  return {
+    {"type", "text"},
+    {"text", QString::fromUtf8(QJsonDocument{object}.toJson(QJsonDocument::Compact))},
+  };
+}
+
+std::vector<mdl::GroupNode*> allGroupNodes(mdl::Map& map)
+{
+  auto result = std::vector<mdl::GroupNode*>{};
+  for (auto* node : mdl::collectDescendants(
+         std::vector<mdl::Node*>{&map.worldNode()},
+         [](const mdl::GroupNode&) { return true; }))
+  {
+    result.push_back(static_cast<mdl::GroupNode*>(node));
+  }
+  return result;
+}
+
+/** Whether two boxes share some volume (touching is not enough). */
+bool boxesOverlap(const vm::bbox3d& a, const vm::bbox3d& b)
+{
+  constexpr auto epsilon = 0.01;
+  for (size_t i = 0; i < 3; ++i)
+  {
+    if (a.min[i] >= b.max[i] - epsilon || b.min[i] >= a.max[i] - epsilon)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool hasVolume(const vm::bbox3d& box)
+{
+  return boxesOverlap(box, box);
+}
+
+// Orthographic plan views
+
+struct ViewSpec
+{
+  const char* name;
+  size_t u, v, depth;
+  double nearSign;
+  const char* right;
+  const char* up;
+};
+
+constexpr auto Views = std::array{
+  ViewSpec{"top", 0, 1, 2, 1.0, "+x", "+y"},
+  ViewSpec{"front", 0, 2, 1, -1.0, "+x", "+z"},
+  ViewSpec{"side", 1, 2, 0, 1.0, "+y", "+z"},
+};
+
+/** Andrew's monotone chain. */
+QPolygonF convexHull(std::vector<QPointF> points)
+{
+  std::ranges::sort(points, [](const auto& a, const auto& b) {
+    return a.x() < b.x() || (a.x() == b.x() && a.y() < b.y());
+  });
+  if (points.size() < 3)
+  {
+    return QPolygonF{QList<QPointF>{points.begin(), points.end()}};
+  }
+  const auto cross = [](const QPointF& o, const QPointF& a, const QPointF& b) {
+    return (a.x() - o.x()) * (b.y() - o.y()) - (a.y() - o.y()) * (b.x() - o.x());
+  };
+  auto hull = std::vector<QPointF>(2 * points.size());
+  auto k = size_t{0};
+  for (const auto& p : points)
+  {
+    while (k >= 2 && cross(hull[k - 2], hull[k - 1], p) <= 0)
+    {
+      --k;
+    }
+    hull[k++] = p;
+  }
+  for (auto i = points.size() - 1, lower = k + 1; i-- > 0;)
+  {
+    while (k >= lower && cross(hull[k - 2], hull[k - 1], points[i]) <= 0)
+    {
+      --k;
+    }
+    hull[k++] = points[i];
+  }
+  hull.resize(k - 1);
+  return QPolygonF{QList<QPointF>{hull.begin(), hull.end()}};
+}
+
+void drawHaloText(QPainter& painter, const QPointF& center, const QString& text)
+{
+  const auto metrics = QFontMetricsF{painter.font()};
+  auto path = QPainterPath{};
+  path.addText(
+    center - QPointF{metrics.horizontalAdvance(text) / 2, -metrics.ascent() / 3},
+    painter.font(),
+    text);
+  painter.strokePath(path, QPen{Qt::white, 3});
+  painter.fillPath(path, Qt::black);
+}
+
+QJsonObject renderView(
+  mdl::Map& map, const ViewSpec& view, std::optional<vm::bbox3d> region, const int size)
+{
+  const auto brushes = allBrushNodes(map);
+  auto pointEntities = std::vector<mdl::EntityNode*>{};
+  std::ranges::copy_if(
+    allEntityNodes(map), std::back_inserter(pointEntities), [](const auto* node) {
+      return !node->hasChildren();
+    });
+  const auto inRegion = [&](const vm::bbox3d& bounds) {
+    return !region || boxesOverlap(*region, bounds);
+  };
+
+  auto frame = region;
+  if (!frame)
+  {
+    for (const auto* node : brushes)
+    {
+      frame = frame ? vm::merge(*frame, node->logicalBounds()) : node->logicalBounds();
+    }
+    for (const auto* node : pointEntities)
+    {
+      frame = frame ? vm::merge(*frame, node->logicalBounds()) : node->logicalBounds();
+    }
+    frame = frame ? frame->expand(32) : vm::bbox3d{256};
+  }
+  // nothing lies outside the world, and the grid needs coordinates it can step through
+  const auto lo = vm::max(frame->min, map.worldBounds().min);
+  const auto hi = vm::min(frame->max, map.worldBounds().max);
+
+  const auto u = view.u, v = view.v;
+  const auto extentU = hi[u] - lo[u];
+  const auto extentV = hi[v] - lo[v];
+  if (extentU <= 0 || extentV <= 0 || hi[view.depth] < lo[view.depth])
+  {
+    return errorResult("'region' is flat in this view or outside the world");
+  }
+  frame = vm::bbox3d{lo, hi};
+
+  constexpr auto pad = 48.0;
+  const auto scale = (size - 2 * pad) / std::max(extentU, extentV);
+  auto image = QImage{
+    int(std::ceil(extentU * scale + 2 * pad)),
+    int(std::ceil(extentV * scale + 2 * pad)),
+    QImage::Format_RGB32};
+  image.fill(Qt::white);
+  const auto toPixel = [&](const vm::vec3d& p) {
+    return QPointF{
+      pad + (p[u] - frame->min[u]) * scale, pad + (frame->max[v] - p[v]) * scale};
+  };
+
+  auto painter = QPainter{&image};
+  painter.setRenderHint(QPainter::Antialiasing);
+  auto font = painter.font();
+  font.setPixelSize(11);
+  painter.setFont(font);
+
+  // grid, labelled along the top and left margins
+  auto step = 1.0;
+  while (step * scale < 16)
+  {
+    step *= 2;
+  }
+  auto labelStep = step;
+  while (labelStep * scale < 48)
+  {
+    labelStep *= 2;
+  }
+  const auto area = QRectF{pad, pad, extentU * scale, extentV * scale};
+  for (const auto axis : {u, v})
+  {
+    for (auto w = std::ceil(frame->min[axis] / step) * step; w <= frame->max[axis];
+         w += step)
+    {
+      const auto labelled = std::fmod(w, labelStep) == 0;
+      painter.setPen(
+        w == 0     ? QColor{150, 150, 150}
+        : labelled ? QColor{210, 210, 210}
+                   : QColor{235, 235, 235});
+      auto point = frame->min;
+      point[axis] = w;
+      const auto p = toPixel(point);
+      if (axis == u)
+      {
+        painter.drawLine(QPointF{p.x(), area.top()}, QPointF{p.x(), area.bottom()});
+      }
+      else
+      {
+        painter.drawLine(QPointF{area.left(), p.y()}, QPointF{area.right(), p.y()});
+      }
+      if (labelled)
+      {
+        painter.setPen(Qt::darkGray);
+        const auto label = QString::number(w);
+        if (axis == u)
+        {
+          painter.drawText(QRectF{p.x() - 30, pad - 18, 60, 14}, Qt::AlignCenter, label);
+        }
+        else
+        {
+          painter.drawText(
+            QRectF{0, p.y() - 7, pad - 4, 14}, Qt::AlignRight | Qt::AlignVCenter, label);
+        }
+      }
+    }
+  }
+
+  painter.setClipRect(area);
+
+  // brushes, far to near
+  auto visible = std::vector<mdl::BrushNode*>{};
+  std::ranges::copy_if(brushes, std::back_inserter(visible), [&](const auto* node) {
+    return inRegion(node->logicalBounds());
+  });
+  std::ranges::sort(visible, [&](const auto* a, const auto* b) {
+    return view.nearSign * a->logicalBounds().center()[view.depth]
+           < view.nearSign * b->logicalBounds().center()[view.depth];
+  });
+  for (const auto* node : visible)
+  {
+    auto points = std::vector<QPointF>{};
+    for (const auto& position : node->brush().vertexPositions())
+    {
+      points.push_back(toPixel(position));
+    }
+    const auto* entity = node->entity();
+    const auto color = node->selected()                       ? QColor{230, 120, 0}
+                       : entity && entity != &map.worldNode() ? QColor{40, 90, 200}
+                                                              : QColor{40, 40, 40};
+    auto fill = color;
+    fill.setAlpha(28);
+    painter.setPen(QPen{color, node->selected() ? 2.0 : 1.0});
+    painter.setBrush(fill);
+    painter.drawPolygon(convexHull(std::move(points)));
+  }
+
+  // point entities
+  painter.setBrush(QColor{30, 160, 60, 60});
+  for (const auto* node : pointEntities)
+  {
+    const auto& bounds = node->logicalBounds();
+    if (!inRegion(bounds))
+    {
+      continue;
+    }
+    const auto rect = QRectF{toPixel(bounds.min), toPixel(bounds.max)}.normalized();
+    painter.setPen(
+      QPen{node->selected() ? QColor{230, 120, 0} : QColor{30, 130, 50}, 1.5});
+    painter.drawRect(rect);
+    painter.setPen(QColor{30, 110, 40});
+    painter.drawText(rect.bottomLeft() + QPointF{0, 12}, qs(node->entity().classname()));
+  }
+
+  // group names
+  font.setBold(true);
+  font.setPixelSize(13);
+  painter.setFont(font);
+  for (const auto* group : allGroupNodes(map))
+  {
+    if (inRegion(group->logicalBounds()))
+    {
+      drawHaloText(
+        painter, toPixel(group->logicalBounds().center()), qs(group->group().name()));
+    }
+  }
+
+  painter.setClipping(false);
+  painter.setPen(Qt::black);
+  painter.drawText(
+    QPointF{4, 14},
+    QString{"%1 view - right %2, up %3 - grid %4"}
+      .arg(view.name)
+      .arg(view.right)
+      .arg(view.up)
+      .arg(step));
+  painter.end();
+
+  const auto axisName = [](const size_t axis) { return QString{"xyz"[axis]}; };
+  return QJsonObject{
+    {"content",
+     QJsonArray{
+       imageContent(image),
+       jsonContent({
+         {"view", view.name},
+         {"right", view.right},
+         {"up", view.up},
+         {"grid", step},
+         {"region", toJson(*frame)},
+         {"pixelToWorld",
+          QString{"%1 = %2 + (px - %3) / %4, %5 = %6 - (py - %3) / %4"}
+            .arg(axisName(u))
+            .arg(frame->min[u])
+            .arg(pad)
+            .arg(scale)
+            .arg(axisName(v))
+            .arg(frame->max[v])},
+       }),
+     }},
+  };
 }
 
 // Tools
@@ -864,27 +1187,58 @@ const std::vector<Tool>& tools()
     },
     {
       "screenshot",
-      "Returns a PNG of the 3D view, to check the result of changes.",
+      "Returns a PNG of the 3D view, to check the result of changes, with the camera it "
+      "was taken from. render_view gives exact top and side plans.",
       R"({"type":"object","properties":{}})",
       [](MapWindow& window, const Args&) {
-        auto* view = window.findChild<MapView3D*>();
+        auto* view = view3D(window);
         if (!view || !view->isVisible())
         {
           return errorResult("The 3D view is not visible");
         }
-
-        auto png = QByteArray{};
-        auto buffer = QBuffer{&png};
-        buffer.open(QIODevice::WriteOnly);
-        view->grabFramebuffer().save(&buffer, "PNG");
+        const auto& camera = view->perspectiveCamera();
+        auto info = cameraInfo(camera);
+        info["fov"] = camera.fov();
         return QJsonObject{
           {"content",
-           QJsonArray{QJsonObject{
-             {"type", "image"},
-             {"data", QString::fromLatin1(png.toBase64())},
-             {"mimeType", "image/png"},
-           }}},
+           QJsonArray{imageContent(view->grabFramebuffer()), jsonContent(info)}},
         };
+      },
+      Kind::ReadOnly,
+    },
+    {
+      "render_view",
+      "Draws a labelled orthographic plan of the map: brush outlines, point entities, "
+      "group names and a coordinate grid. Selected objects are orange, brush entities "
+      "blue. Use 'region' to frame an area and to cut away what is in front, e.g. a top "
+      "view with max z below the ceiling shows the floor plan. Returns the image and how "
+      "pixels map to world coordinates.",
+      R"({"type":"object","properties":{
+        "view":{"type":"string","enum":["top","front","side"],"description":"top looks down (right +x, up +y), front looks along +y (right +x, up +z), side looks along -x (right +y, up +z). Default top."},
+        "region":{"$ref":"#/$defs/box"},
+        "size":{"type":"integer","description":"Longest image side in pixels, 256-2048, default 1024"}}})",
+      [](MapWindow& window, const Args& args) {
+        const auto viewName = args["view"].toString("top");
+        const auto view = std::ranges::find_if(
+          Views, [&](const auto& candidate) { return viewName == candidate.name; });
+        if (view == Views.end())
+        {
+          return errorResult("'view' must be top, front or side");
+        }
+        auto region = std::optional<vm::bbox3d>{};
+        if (args.contains("region"))
+        {
+          region = toBBox(args["region"]);
+          if (!region)
+          {
+            return errorResult("'region' must be {min:[x,y,z], max:[x,y,z]}");
+          }
+        }
+        return renderView(
+          window.document().map(),
+          *view,
+          region,
+          std::clamp(args["size"].toInt(1024), 256, 2048));
       },
       Kind::ReadOnly,
     },

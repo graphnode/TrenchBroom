@@ -1914,6 +1914,28 @@ const std::vector<Tool>& tools()
           }
         }
 
+        // A piece inside the air of a room being carved into would seal the opening
+        // again. Such a piece lies in that room's group and is walled in on all sides
+        // by the brushes as they were before carving, which the new room's own pieces
+        // don't count towards.
+        // ponytail: walls are bounding boxes and any brush counts, so a piece in the
+        // notch of an L-shaped group with rooms beyond it on every side is dropped too;
+        // flood-fill the air if that matters.
+        auto walls = std::vector<vm::bbox3d>{};
+        for (const auto* node : structuralBrushNodes(map))
+        {
+          walls.push_back(node->logicalBounds());
+        }
+        const auto insideCarvedRoom = [&](const mdl::Brush& fragment) {
+          return std::ranges::any_of(
+                   carvedGroups,
+                   [&](const auto* group) {
+                     return group->logicalBounds().expand(0.01).contains(
+                       fragment.bounds());
+                   })
+                 && enclosed(fragment.bounds().center(), walls);
+        };
+
         auto transaction = mdl::Transaction{map, "Build Voids"};
         const auto fail = [&](const QString& message) {
           transaction.cancel();
@@ -1962,26 +1984,6 @@ const std::vector<Tool>& tools()
         {
           subtrahends.push_back(&node->brush());
         }
-        // A piece inside the air of a room being carved into would seal the opening
-        // again. Such a piece lies in that room's group and is walled in on all sides.
-        auto walls = std::vector<vm::bbox3d>{};
-        for (const auto* node : structuralBrushNodes(map))
-        {
-          walls.push_back(node->logicalBounds());
-        }
-        for (const auto& v : voids)
-        {
-          std::ranges::copy(shellBoxes(v, thickness), std::back_inserter(walls));
-        }
-        const auto insideCarvedRoom = [&](const mdl::Brush& fragment) {
-          return std::ranges::any_of(
-                   carvedGroups,
-                   [&](const auto* group) {
-                     return group->logicalBounds().expand(0.01).contains(
-                       fragment.bounds());
-                   })
-                 && enclosed(fragment.bounds().center(), walls);
-        };
         auto shells = std::vector<std::deque<mdl::Brush>>(voids.size());
         for (size_t i = 0; i < voids.size(); ++i)
         {

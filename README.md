@@ -30,16 +30,20 @@ Other clients, such as Cursor, accept `{"mcpServers": {"trenchbroom": {"url": "h
 
 ### Tools
 
-The tools act on the map in the front window. Each call is a single step in the undo history, so you can undo anything the agent did.
+The tools act on the map in the front window. Each call is a single step in the undo history, so you can undo anything the agent did; `batch` runs several calls as one step.
 
 | Area | Tools |
 |---|---|
-| Inspect | `get_map_info`, `list_entities`, `list_brushes` (filter by box or material) |
-| Select | `select` (all, none, invert, classname, material, everything inside a box) |
-| Create | `create_box_brush`, `create_entity` (point entities at an origin, brush entities from the selected brushes) |
-| Edit | `set_entity_property`, `set_material`, `translate_selection`, `rotate_selection`, `scale_selection`, `duplicate_selection`, `delete_selection`, `csg` (merge, subtract, intersect, hollow) |
-| View | `set_camera` (position, look-at target, or frame the selection), `screenshot` (PNG of the 3D view) |
-| File | `undo`, `redo`, `save` |
+| Inspect | `get_map_info` (including groups), `list_entities`, `list_brushes` (filter by box or material), `list_materials`, `list_entity_definitions` |
+| Select | `select` (all, none, invert, classname, material, group, everything inside a box), `group_selection`, `ungroup_selection`, `open_group`, `close_group` |
+| Build | `build_voids` (rooms from their air space, see below), `carve_opening` (doors and windows), `create_shape` (stairs, ramp, cylinder, cone, sphere, pipe, arch), `create_box_brush`, `create_brush_from_points`, `create_entity` |
+| Edit | `set_entity_property`, `set_material`, `set_face_materials` (by face direction), `translate_selection`, `rotate_selection`, `scale_selection`, `duplicate_selection`, `delete_selection`, `csg` (merge, subtract, intersect, hollow with a wall thickness) |
+| View | `render_view` (labelled top, front and side plans with a coordinate grid), `set_camera`, `screenshot` (PNG of the 3D view with its camera) |
+| File | `batch`, `undo`, `redo`, `save` |
+
+`build_voids` takes the inside of each room or corridor and builds floor, ceiling and walls around it. The wall pieces butt together without overlapping, and voids in the same call that touch are connected. A room built later reuses existing walls instead of doubling them, and only cuts into existing brushes when asked to (`carve`), which also opens it into the room behind. Each room becomes a named group. Materials can be given per face direction (`top`, `bottom`, `sides`, `+x`, ...), with a separate material for outer faces that defaults to the game's caulk.
+
+The server also tells agents the suggested workflow on connect, and `get_map_info` reports the player's size from the game's player start, so agents scale rooms and doors to the game. `build_voids` can also fill each room with a brush entity (`fill`), for games that mark open space with one.
 
 ### Security
 

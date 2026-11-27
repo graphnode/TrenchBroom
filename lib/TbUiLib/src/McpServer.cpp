@@ -1818,6 +1818,11 @@ const std::vector<Tool>& tools()
               QString{"voids[%1] needs 'min' and 'max' with min < max on every axis"}.arg(
                 i));
           }
+          if (!map.worldBounds().contains(bounds->expand(thickness)))
+          {
+            return errorResult(
+              QString{"voids[%1] and its walls must lie inside the world bounds"}.arg(i));
+          }
           voids.push_back(*bounds);
           const auto name = voidArray[i]["name"].toString();
           names.append(name.isEmpty() ? QString{"room%1"}.arg(i + 1) : name);
@@ -1910,6 +1915,10 @@ const std::vector<Tool>& tools()
         }
 
         auto transaction = mdl::Transaction{map, "Build Voids"};
+        const auto fail = [&](const QString& message) {
+          transaction.cancel();
+          return errorResult(message);
+        };
         mdl::deselectAll(map);
         if (!hits.empty())
         {
@@ -1998,6 +2007,11 @@ const std::vector<Tool>& tools()
           }
         }
 
+        if (!errors.isEmpty())
+        {
+          return fail("Could not build: " + errors.join("; "));
+        }
+
         auto groups = std::vector<mdl::Node*>{};
         auto report = QJsonArray{};
         for (size_t i = 0; i < voids.size(); ++i)
@@ -2011,22 +2025,24 @@ const std::vector<Tool>& tools()
           auto added = mdl::addNodes(map, mdl::parentForNodes(map), std::move(nodes));
           if (fillDefinition)
           {
-            if (auto fill = unwrap(builder.createCuboid(voids[i], fillMaterial), errors))
+            auto fill = unwrap(builder.createCuboid(voids[i], fillMaterial), errors);
+            auto* fillNode = fill ? mdl::addNode(
+                                      map,
+                                      mdl::parentForNodes(map),
+                                      std::make_unique<mdl::BrushNode>(std::move(*fill)))
+                                  : nullptr;
+            if (fillNode)
             {
-              auto* fillNode = mdl::addNode(
-                map,
-                mdl::parentForNodes(map),
-                std::make_unique<mdl::BrushNode>(std::move(*fill)));
-              if (fillNode)
-              {
-                mdl::selectNodes(map, {fillNode});
-                if (auto* entity = mdl::createBrushEntity(map, *fillDefinition))
-                {
-                  added.push_back(entity);
-                }
-                mdl::deselectAll(map);
-              }
+              mdl::selectNodes(map, {fillNode});
             }
+            auto* entity =
+              fillNode ? mdl::createBrushEntity(map, *fillDefinition) : nullptr;
+            if (!entity)
+            {
+              return fail("Could not fill '" + names[qsizetype(i)] + "'");
+            }
+            added.push_back(entity);
+            mdl::deselectAll(map);
           }
           if (!added.empty())
           {
@@ -2047,14 +2063,11 @@ const std::vector<Tool>& tools()
             });
         }
         mdl::selectNodes(map, groups);
-        transaction.commit();
-
-        auto result = QJsonObject{{"voids", report}, {"carved", qsizetype(hits.size())}};
-        if (!errors.isEmpty())
+        if (!transaction.commit())
         {
-          result["warnings"] = QJsonArray::fromStringList(errors);
+          return errorResult(CommitError);
         }
-        return jsonResult(result);
+        return jsonResult({{"voids", report}, {"carved", qsizetype(hits.size())}});
       },
     },
     {
@@ -2098,14 +2111,13 @@ const std::vector<Tool>& tools()
         auto transaction = mdl::Transaction{map, "Carve Opening"};
         mdl::deselectAll(map);
         carveBrushes(map, hits, {&*cutter}, material, errors);
-        transaction.commit();
-
-        auto result = QJsonObject{{"cut", qsizetype(hits.size())}};
         if (!errors.isEmpty())
         {
-          result["warnings"] = QJsonArray::fromStringList(errors);
+          transaction.cancel();
+          return errorResult("Could not carve: " + errors.join("; "));
         }
-        return jsonResult(result);
+        return transaction.commit() ? jsonResult({{"cut", qsizetype(hits.size())}})
+                                    : errorResult(CommitError);
       },
     },
     {

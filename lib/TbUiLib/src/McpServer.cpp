@@ -1770,7 +1770,8 @@ const std::vector<Tool>& tools()
       "'carve' is set, which cuts it out of them and opens it into the rooms behind "
       "(wall pieces that would fall inside the air of a group it carves into are left "
       "out). Each void becomes a group named after it. Inner faces get floor/ceiling/"
-      "walls materials, outer faces 'outside'.",
+      "walls materials, outer faces 'outside'. 'fill' also fills each void with a brush "
+      "entity, for games that mark open space or volumes with one.",
       R"({"type":"object","required":["voids"],"properties":{
         "voids":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","required":["min","max"],"properties":{
           "name":{"type":"string","description":"Group name, default room1, room2, ..."},
@@ -1778,6 +1779,9 @@ const std::vector<Tool>& tools()
           "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}},
         "thickness":{"type":"number","description":"Wall thickness, default 16"},
         "carve":{"type":"boolean","description":"Cut the voids out of existing brushes they overlap and connect them to the rooms behind"},
+        "fill":{"type":"object","required":["classname"],"properties":{
+          "classname":{"type":"string","description":"A brush entity class"},
+          "material":{"type":"string","description":"Default: the current material"}}},
         "materials":{"type":"object","properties":{
           "walls":{"type":"string","description":"Default: the current material"},
           "floor":{"type":"string","description":"Default: walls"},
@@ -1819,6 +1823,20 @@ const std::vector<Tool>& tools()
         materials.outside = materialArgs.contains("outside")
                               ? materialArgs["outside"].toString().toStdString()
                               : caulkMaterial(map).value_or(materials.walls);
+
+        const auto* fillDefinition =
+          args.contains("fill") ? map.entityDefinitionManager().definition(
+                                    args["fill"]["classname"].toString().toStdString())
+                                : nullptr;
+        if (
+          args.contains("fill")
+          && (!fillDefinition || mdl::getType(*fillDefinition) != mdl::EntityDefinitionType::Brush))
+        {
+          return errorResult(
+            "'fill' needs the classname of a brush entity the game defines");
+        }
+        const auto fillMaterial =
+          args["fill"]["material"].toString(qs(map.currentMaterialName())).toStdString();
 
         const auto builder = brushBuilder(map);
         auto errors = QStringList{};
@@ -1979,10 +1997,28 @@ const std::vector<Tool>& tools()
             nodes.push_back(std::make_unique<mdl::BrushNode>(std::move(brush)));
           }
           const auto count = qsizetype(nodes.size());
-          if (!nodes.empty())
+          auto added = mdl::addNodes(map, mdl::parentForNodes(map), std::move(nodes));
+          if (fillDefinition)
           {
-            const auto added =
-              mdl::addNodes(map, mdl::parentForNodes(map), std::move(nodes));
+            if (auto fill = unwrap(builder.createCuboid(voids[i], fillMaterial), errors))
+            {
+              auto* fillNode = mdl::addNode(
+                map,
+                mdl::parentForNodes(map),
+                std::make_unique<mdl::BrushNode>(std::move(*fill)));
+              if (fillNode)
+              {
+                mdl::selectNodes(map, {fillNode});
+                if (auto* entity = mdl::createBrushEntity(map, *fillDefinition))
+                {
+                  added.push_back(entity);
+                }
+                mdl::deselectAll(map);
+              }
+            }
+          }
+          if (!added.empty())
+          {
             mdl::selectNodes(map, added);
             if (
               auto* group =

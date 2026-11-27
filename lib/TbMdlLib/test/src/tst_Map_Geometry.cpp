@@ -1598,6 +1598,14 @@ TEST_CASE("Map_Geometry")
       CHECK(map.editorContext().currentLayer()->childCount() == 2);
       CHECK(!map.modified());
     }
+
+    SECTION("With an explicit thickness, both brushes are hollowed")
+    {
+      selectAllNodes(map);
+      CHECK(csgHollow(map, 4.0));
+
+      CHECK(map.editorContext().currentLayer()->childCount() == 12);
+    }
   }
 
   SECTION("extrudeBrushes")

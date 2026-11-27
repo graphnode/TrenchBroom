@@ -850,6 +850,11 @@ bool csgIntersect(Map& map)
 
 bool csgHollow(Map& map)
 {
+  return csgHollow(map, double(map.grid().actualSize()));
+}
+
+bool csgHollow(Map& map, const double thickness)
+{
   const auto brushNodes = map.selection().brushes;
   if (brushNodes.empty())
   {
@@ -865,7 +870,7 @@ bool csgHollow(Map& map)
     const auto& originalBrush = brushNode->brush();
 
     auto shrunkenBrush = originalBrush;
-    shrunkenBrush.expand(map.worldBounds(), -double(map.grid().actualSize()), true)
+    shrunkenBrush.expand(map.worldBounds(), -thickness, true)
       | kdl::and_then([&]() {
           didHollowAnything = true;
 

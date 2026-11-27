@@ -89,10 +89,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <variant>
 
 namespace tb::ui
@@ -295,6 +297,22 @@ std::vector<mdl::GroupNode*> allGroupNodes(mdl::Map& map)
   return result;
 }
 
+/** Describes where a brush lives, for error messages. */
+QString describe(const mdl::Map& map, const mdl::BrushNode& node)
+{
+  for (const auto* parent = node.parent(); parent; parent = parent->parent())
+  {
+    if (const auto* group = dynamic_cast<const mdl::GroupNode*>(parent))
+    {
+      return "a brush of group '" + qs(group->group().name()) + "'";
+    }
+  }
+  const auto* entity = node.entity();
+  return entity && entity != &map.worldNode()
+           ? "a brush of " + qs(entity->entity().classname())
+           : QString{"a world brush"};
+}
+
 /** Whether two boxes share some volume (touching is not enough). */
 bool boxesOverlap(const vm::bbox3d& a, const vm::bbox3d& b)
 {
@@ -312,6 +330,20 @@ bool boxesOverlap(const vm::bbox3d& a, const vm::bbox3d& b)
 bool hasVolume(const vm::bbox3d& box)
 {
   return boxesOverlap(box, box);
+}
+
+/** Whether 'point' is strictly inside 'box'. */
+bool insideBox(const vm::vec3d& point, const vm::bbox3d& box)
+{
+  constexpr auto epsilon = 0.01;
+  for (size_t i = 0; i < 3; ++i)
+  {
+    if (point[i] <= box.min[i] + epsilon || point[i] >= box.max[i] - epsilon)
+    {
+      return false;
+    }
+  }
+  return true;
 }
 
 mdl::BrushBuilder brushBuilder(const mdl::Map& map)
@@ -335,6 +367,69 @@ std::optional<T> unwrap(Result<T> result, QStringList& errors)
              return std::optional<T>{};
            })
          | kdl::value();
+}
+
+bool brushesOverlap(const mdl::Map& map, const mdl::Brush& a, const mdl::Brush& b)
+{
+  if (!boxesOverlap(a.bounds(), b.bounds()))
+  {
+    return false;
+  }
+  auto intersection = a;
+  return (intersection.intersect(map.worldBounds(), b) | kdl::is_success())
+         && hasVolume(intersection.bounds());
+}
+
+/** Subtracts the brushes that overlap 'brush' from it and returns what remains. */
+std::vector<mdl::Brush> subtractBrushes(
+  const mdl::Map& map,
+  const mdl::Brush& brush,
+  const std::vector<const mdl::Brush*>& subtrahends,
+  const std::string& material,
+  QStringList& errors)
+{
+  auto overlapping = std::vector<const mdl::Brush*>{};
+  std::ranges::copy_if(subtrahends, std::back_inserter(overlapping), [&](const auto* s) {
+    return boxesOverlap(brush.bounds(), s->bounds());
+  });
+  if (overlapping.empty())
+  {
+    return {brush};
+  }
+
+  auto result = std::vector<mdl::Brush>{};
+  for (auto& fragment : brush.subtract(
+         map.worldNode().mapFormat(), map.worldBounds(), material, overlapping))
+  {
+    if (auto b = unwrap(std::move(fragment), errors))
+    {
+      result.push_back(std::move(*b));
+    }
+  }
+  return result;
+}
+
+/** Replaces each node with what remains after cutting the cutters out of it. */
+void carveBrushes(
+  mdl::Map& map,
+  const std::vector<mdl::BrushNode*>& nodes,
+  const std::vector<const mdl::Brush*>& cutters,
+  const std::string& material,
+  QStringList& errors)
+{
+  auto toAdd = kdl::flat_map<mdl::Node*, std::vector<std::unique_ptr<mdl::Node>>>{};
+  auto toRemove = std::vector<mdl::Node*>{};
+  for (auto* node : nodes)
+  {
+    for (auto& fragment : subtractBrushes(map, node->brush(), cutters, material, errors))
+    {
+      toAdd[node->parent()].push_back(
+        std::make_unique<mdl::BrushNode>(std::move(fragment)));
+    }
+    toRemove.push_back(node);
+  }
+  mdl::addNodes(map, std::move(toAdd));
+  mdl::removeNodes(map, toRemove);
 }
 
 // committing fails when the change can't be propagated to linked groups
@@ -457,6 +552,92 @@ void applyFaceMaterials(mdl::Brush& brush, const FaceMaterials& materials)
 
 const auto MaterialError = QString{
   "'material' must be a material name or {top|bottom|sides|+x|-x|+y|-y|default: name}"};
+
+std::optional<std::string> caulkMaterial(mdl::Map& map)
+{
+  for (const auto* material : map.materialManager().materials())
+  {
+    if (qs(material->name()).endsWith("caulk", Qt::CaseInsensitive))
+    {
+      return material->name();
+    }
+  }
+  return std::nullopt;
+}
+
+// Void-first building
+
+/**
+ * The six wall pieces around a void. They butt together without overlapping: floor and
+ * ceiling span the whole footprint, the y walls the full length between them and the x
+ * walls fit in between.
+ */
+std::array<vm::bbox3d, 6> shellBoxes(const vm::bbox3d& room, const double t)
+{
+  const auto& a = room.min;
+  const auto& b = room.max;
+  const auto lo = a - vm::vec3d{t, t, t};
+  const auto hi = b + vm::vec3d{t, t, t};
+  return {
+    vm::bbox3d{{lo.x(), lo.y(), lo.z()}, {hi.x(), hi.y(), a.z()}},
+    vm::bbox3d{{lo.x(), lo.y(), b.z()}, {hi.x(), hi.y(), hi.z()}},
+    vm::bbox3d{{lo.x(), lo.y(), a.z()}, {hi.x(), a.y(), b.z()}},
+    vm::bbox3d{{lo.x(), b.y(), a.z()}, {hi.x(), hi.y(), b.z()}},
+    vm::bbox3d{{lo.x(), a.y(), a.z()}, {a.x(), b.y(), b.z()}},
+    vm::bbox3d{{b.x(), a.y(), a.z()}, {hi.x(), b.y(), b.z()}},
+  };
+}
+
+/**
+ * Whether walls surround 'point' on all six sides, as they do inside a room. Looking
+ * along each axis both ways, some wall must cover the point's other two coordinates.
+ */
+bool enclosed(const vm::vec3d& point, const std::vector<vm::bbox3d>& walls)
+{
+  for (size_t axis = 0; axis < 3; ++axis)
+  {
+    for (const auto ahead : {true, false})
+    {
+      if (!std::ranges::any_of(walls, [&](const auto& wall) {
+            for (size_t other = 0; other < 3; ++other)
+            {
+              if (
+                other != axis
+                && (point[other] < wall.min[other] || point[other] > wall.max[other]))
+              {
+                return false;
+              }
+            }
+            return ahead ? wall.min[axis] >= point[axis] : wall.max[axis] <= point[axis];
+          }))
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+struct RoomMaterials
+{
+  std::string floor, ceiling, walls, outside;
+};
+
+/** The material a face gets: an inner material if it faces into one of the voids. */
+const std::string& roomMaterialFor(
+  const mdl::BrushFace& face,
+  const std::vector<vm::bbox3d>& voids,
+  const RoomMaterials& materials)
+{
+  const auto probe = face.center() + face.normal() * 0.5;
+  if (!std::ranges::any_of(voids, [&](const auto& v) { return insideBox(probe, v); }))
+  {
+    return materials.outside;
+  }
+  return face.normal().z() > 0.7    ? materials.floor
+         : face.normal().z() < -0.7 ? materials.ceiling
+                                    : materials.walls;
+}
 
 // Orthographic plan views
 
@@ -1578,6 +1759,307 @@ const std::vector<Tool>& tools()
         return jsonResult({{"total", total}, {"definitions", definitions}});
       },
       Kind::ReadOnly,
+    },
+    {
+      "build_voids",
+      "Builds sealed rooms from their air space: give the inside of each room or "
+      "corridor and this builds floor, ceiling and walls around it. Wall pieces butt "
+      "together without overlapping. Voids in the same call that overlap or touch are "
+      "connected (the wall between them is left out). Existing brushes are reused as "
+      "walls rather than doubled. A void must not overlap existing brushes unless "
+      "'carve' is set, which cuts it out of them and opens it into the rooms behind "
+      "(wall pieces that would fall inside the air of a group it carves into are left "
+      "out). Each void becomes a group named after it. Inner faces get floor/ceiling/"
+      "walls materials, outer faces 'outside'.",
+      R"({"type":"object","required":["voids"],"properties":{
+        "voids":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","required":["min","max"],"properties":{
+          "name":{"type":"string","description":"Group name, default room1, room2, ..."},
+          "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+          "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}},
+        "thickness":{"type":"number","description":"Wall thickness, default 16"},
+        "carve":{"type":"boolean","description":"Cut the voids out of existing brushes they overlap and connect them to the rooms behind"},
+        "materials":{"type":"object","properties":{
+          "walls":{"type":"string","description":"Default: the current material"},
+          "floor":{"type":"string","description":"Default: walls"},
+          "ceiling":{"type":"string","description":"Default: walls"},
+          "outside":{"type":"string","description":"Default: a caulk material if the game has one, else walls"}}}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto voidArray = args["voids"].toArray();
+        const auto thickness = args["thickness"].toDouble(16);
+        if (voidArray.isEmpty() || voidArray.size() > 64 || thickness <= 0)
+        {
+          return errorResult("Need 1 to 64 'voids' and a positive 'thickness'");
+        }
+
+        auto names = QStringList{};
+        auto voids = std::vector<vm::bbox3d>{};
+        for (qsizetype i = 0; i < voidArray.size(); ++i)
+        {
+          const auto bounds = toBBox(voidArray[i]);
+          if (!bounds || !hasVolume(*bounds))
+          {
+            return errorResult(
+              QString{"voids[%1] needs 'min' and 'max' with min < max on every axis"}.arg(
+                i));
+          }
+          voids.push_back(*bounds);
+          const auto name = voidArray[i]["name"].toString();
+          names.append(name.isEmpty() ? QString{"room%1"}.arg(i + 1) : name);
+        }
+
+        const auto materialArgs = args["materials"].toObject();
+        auto materials = RoomMaterials{};
+        materials.walls =
+          materialArgs["walls"].toString(qs(map.currentMaterialName())).toStdString();
+        materials.floor =
+          materialArgs["floor"].toString(qs(materials.walls)).toStdString();
+        materials.ceiling =
+          materialArgs["ceiling"].toString(qs(materials.walls)).toStdString();
+        materials.outside = materialArgs.contains("outside")
+                              ? materialArgs["outside"].toString().toStdString()
+                              : caulkMaterial(map).value_or(materials.walls);
+
+        const auto builder = brushBuilder(map);
+        auto errors = QStringList{};
+        auto voidBrushes = std::vector<mdl::Brush>{};
+        for (const auto& bounds : voids)
+        {
+          auto brush = unwrap(builder.createCuboid(bounds, materials.outside), errors);
+          if (!brush)
+          {
+            return errorResult("Could not build: " + errors.join("; "));
+          }
+          voidBrushes.push_back(std::move(*brush));
+        }
+        auto voidPointers = std::vector<const mdl::Brush*>{};
+        for (const auto& brush : voidBrushes)
+        {
+          voidPointers.push_back(&brush);
+        }
+
+        auto hits = std::vector<mdl::BrushNode*>{};
+        for (auto* node : allBrushNodes(map))
+        {
+          if (std::ranges::any_of(voidBrushes, [&](const auto& brush) {
+                return brushesOverlap(map, node->brush(), brush);
+              }))
+          {
+            hits.push_back(node);
+          }
+        }
+        const auto carve = args["carve"].toBool();
+        if (!hits.empty() && !carve)
+        {
+          auto described = QStringList{};
+          for (const auto* node : hits | std::views::take(5))
+          {
+            described.append(describe(map, *node));
+          }
+          return errorResult(
+            QString{"The voids overlap %1 existing brushes (%2). Move them, or pass "
+                    "carve:true to cut the voids out of those brushes."}
+              .arg(hits.size())
+              .arg(described.join(", ")));
+        }
+
+        // the groups being carved into, found before carving replaces their brushes
+        auto carvedGroups = std::vector<const mdl::GroupNode*>{};
+        for (const auto* node : hits)
+        {
+          for (const auto* parent = node->parent(); parent; parent = parent->parent())
+          {
+            if (const auto* group = dynamic_cast<const mdl::GroupNode*>(parent))
+            {
+              if (std::ranges::find(carvedGroups, group) == carvedGroups.end())
+              {
+                carvedGroups.push_back(group);
+              }
+              break;
+            }
+          }
+        }
+
+        auto transaction = mdl::Transaction{map, "Build Voids"};
+        mdl::deselectAll(map);
+        if (!hits.empty())
+        {
+          carveBrushes(map, hits, voidPointers, materials.walls, errors);
+        }
+
+        // existing faces that now face into a void get the inner materials
+        auto retextured = std::vector<std::pair<mdl::Node*, mdl::NodeContents>>{};
+        for (auto* node : allBrushNodes(map))
+        {
+          if (!std::ranges::any_of(voids, [&](const auto& v) {
+                return boxesOverlap(node->logicalBounds(), v.expand(1));
+              }))
+          {
+            continue;
+          }
+          auto brush = node->brush();
+          auto changed = false;
+          for (auto& face : brush.faces())
+          {
+            const auto& material = roomMaterialFor(face, voids, materials);
+            if (&material != &materials.outside && face.materialName() != material)
+            {
+              face.setMaterialName(material);
+              changed = true;
+            }
+          }
+          if (changed)
+          {
+            retextured.emplace_back(node, mdl::NodeContents{std::move(brush)});
+          }
+        }
+        if (!retextured.empty())
+        {
+          mdl::updateNodeContents(map, "Set Materials", std::move(retextured));
+        }
+
+        // existing brushes and earlier pieces are subtracted from each new piece
+        auto subtrahends = voidPointers;
+        for (const auto* node : allBrushNodes(map))
+        {
+          subtrahends.push_back(&node->brush());
+        }
+        // A piece inside the air of a room being carved into would seal the opening
+        // again. Such a piece lies in that room's group and is walled in on all sides.
+        auto walls = std::vector<vm::bbox3d>{};
+        for (const auto* node : allBrushNodes(map))
+        {
+          walls.push_back(node->logicalBounds());
+        }
+        for (const auto& v : voids)
+        {
+          std::ranges::copy(shellBoxes(v, thickness), std::back_inserter(walls));
+        }
+        const auto insideCarvedRoom = [&](const mdl::Brush& fragment) {
+          return std::ranges::any_of(
+                   carvedGroups,
+                   [&](const auto* group) {
+                     return group->logicalBounds().expand(0.01).contains(
+                       fragment.bounds());
+                   })
+                 && enclosed(fragment.bounds().center(), walls);
+        };
+        auto shells = std::vector<std::deque<mdl::Brush>>(voids.size());
+        for (size_t i = 0; i < voids.size(); ++i)
+        {
+          for (const auto& box : shellBoxes(voids[i], thickness))
+          {
+            if (auto piece = unwrap(builder.createCuboid(box, materials.outside), errors))
+            {
+              for (auto& fragment :
+                   subtractBrushes(map, *piece, subtrahends, materials.outside, errors))
+              {
+                if (insideCarvedRoom(fragment))
+                {
+                  continue;
+                }
+                for (auto& face : fragment.faces())
+                {
+                  face.setMaterialName(roomMaterialFor(face, voids, materials));
+                }
+                shells[i].push_back(std::move(fragment));
+                subtrahends.push_back(&shells[i].back());
+              }
+            }
+          }
+        }
+
+        auto groups = std::vector<mdl::Node*>{};
+        auto report = QJsonArray{};
+        for (size_t i = 0; i < voids.size(); ++i)
+        {
+          auto nodes = std::vector<std::unique_ptr<mdl::Node>>{};
+          for (auto& brush : shells[i])
+          {
+            nodes.push_back(std::make_unique<mdl::BrushNode>(std::move(brush)));
+          }
+          const auto count = qsizetype(nodes.size());
+          if (!nodes.empty())
+          {
+            const auto added =
+              mdl::addNodes(map, mdl::parentForNodes(map), std::move(nodes));
+            mdl::selectNodes(map, added);
+            if (
+              auto* group =
+                mdl::groupSelectedNodes(map, names[qsizetype(i)].toStdString()))
+            {
+              groups.push_back(group);
+            }
+            mdl::deselectAll(map);
+          }
+          report.append(
+            QJsonObject{
+              {"name", names[qsizetype(i)]},
+              {"void", toJson(voids[i])},
+              {"brushes", count},
+            });
+        }
+        mdl::selectNodes(map, groups);
+        transaction.commit();
+
+        auto result = QJsonObject{{"voids", report}, {"carved", qsizetype(hits.size())}};
+        if (!errors.isEmpty())
+        {
+          result["warnings"] = QJsonArray::fromStringList(errors);
+        }
+        return jsonResult(result);
+      },
+    },
+    {
+      "carve_opening",
+      "Cuts a box-shaped hole through every brush it overlaps, including brushes in "
+      "groups: a doorway or window through a wall, or a passage between rooms built "
+      "separately. The new faces of the cut use 'material' (default: the current "
+      "material).",
+      R"({"type":"object","required":["min","max"],"properties":{
+        "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "material":{"type":"string"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto bounds = toBBox(args);
+        if (!bounds || !hasVolume(*bounds))
+        {
+          return errorResult(
+            "'min' and 'max' must be [x,y,z] with min < max on every axis");
+        }
+        const auto material =
+          args["material"].toString(qs(map.currentMaterialName())).toStdString();
+        auto errors = QStringList{};
+        const auto cutter =
+          unwrap(brushBuilder(map).createCuboid(*bounds, material), errors);
+        if (!cutter)
+        {
+          return errorResult("Could not carve: " + errors.join("; "));
+        }
+
+        auto hits = std::vector<mdl::BrushNode*>{};
+        std::ranges::copy_if(
+          allBrushNodes(map), std::back_inserter(hits), [&](auto* node) {
+            return brushesOverlap(map, node->brush(), *cutter);
+          });
+        if (hits.empty())
+        {
+          return errorResult("No brush overlaps that box");
+        }
+
+        auto transaction = mdl::Transaction{map, "Carve Opening"};
+        mdl::deselectAll(map);
+        carveBrushes(map, hits, {&*cutter}, material, errors);
+        transaction.commit();
+
+        auto result = QJsonObject{{"cut", qsizetype(hits.size())}};
+        if (!errors.isEmpty())
+        {
+          result["warnings"] = QJsonArray::fromStringList(errors);
+        }
+        return jsonResult(result);
+      },
     },
     {
       "create_shape",

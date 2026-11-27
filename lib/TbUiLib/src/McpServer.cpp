@@ -125,7 +125,8 @@ constexpr auto Instructions =
   "a group is open (open_group), everything created goes into it.\n"
   "Edits report the problems they cause (overlapping brushes, entities stuck in "
   "brushes or each other, too little headroom for the player, editor issues); fix "
-  "them before moving on.";
+  "them before moving on. probe checks floors, ceilings and whether the player fits "
+  "at given points; list_issues lists the editor's issues for the whole map.";
 
 constexpr auto SupportedProtocolVersions = std::array{
   "2025-11-25",
@@ -2067,6 +2068,127 @@ const std::vector<Tool>& tools()
         return QJsonObject{
           {"content", QJsonArray{imageContent(image), jsonContent(info)}},
         };
+      },
+      Kind::ReadOnly,
+    },
+    {
+      "probe",
+      "Reports what is at each point: the brushes and entities containing it, the floor "
+      "below and ceiling above (the nearest world brush surfaces straight down and up) "
+      "with the headroom between them, and whether the player fits standing on that "
+      "floor. Use it to check heights, headroom and where things can stand.",
+      R"({"type":"object","required":["points"],"properties":{
+        "points":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto pointArray = args["points"].toArray();
+        if (pointArray.isEmpty() || pointArray.size() > 64)
+        {
+          return errorResult("Need 1 to 64 'points'");
+        }
+        const auto size = playerSize(map);
+        auto results = QJsonArray{};
+        for (const auto& value : pointArray)
+        {
+          const auto point = toVec3(value);
+          if (!point)
+          {
+            return errorResult("Each point must be [x,y,z]");
+          }
+          auto inside = QJsonArray{};
+          for (const auto* node : allBrushNodes(map))
+          {
+            if (
+              node->logicalBounds().contains(*point)
+              && node->brush().containsPoint(*point))
+            {
+              inside.append(describe(map, *node));
+            }
+          }
+          for (const auto* node : pointEntityNodes(map))
+          {
+            if (node->logicalBounds().contains(*point))
+            {
+              inside.append(describe(*node));
+            }
+          }
+          auto result = QJsonObject{{"point", toJson(*point)}, {"inside", inside}};
+
+          const auto below = distanceToBrush(map, *point, vm::vec3d{0, 0, -1});
+          const auto above = distanceToBrush(map, *point, vm::vec3d{0, 0, 1});
+          if (below)
+          {
+            result["floor"] = point->z() - *below;
+          }
+          if (above)
+          {
+            result["ceiling"] = point->z() + *above;
+          }
+          if (below && above)
+          {
+            result["headroom"] = *below + *above;
+          }
+          if (below && size.isArray())
+          {
+            const auto half = vm::vec3d{size[0].toDouble(), size[1].toDouble(), 0} / 2.0;
+            const auto feet = vm::vec3d{point->x(), point->y(), point->z() - *below};
+            const auto box =
+              vm::bbox3d{feet - half, feet + half + vm::vec3d{0, 0, size[2].toDouble()}};
+            auto blocked = QJsonArray{};
+            for (const auto* node : structuralBrushNodes(map))
+            {
+              if (brushOverlapsBox(map, node->brush(), box))
+              {
+                blocked.append(
+                  describe(map, *node) + " at " + boundsText(node->logicalBounds()));
+              }
+            }
+            result["playerFits"] = blocked.isEmpty();
+            if (!blocked.isEmpty())
+            {
+              result["blockedBy"] = blocked;
+            }
+          }
+          results.append(result);
+        }
+        return jsonResult({{"points", results}});
+      },
+      Kind::ReadOnly,
+    },
+    {
+      "list_issues",
+      "Lists the problems the editor finds in the map, as in its issue browser: missing "
+      "properties, empty groups and entities, brushes outside the world, and so on. "
+      "Empty property values usually come from a class's defaults and are meant to stay "
+      "empty; don't make up values for them.",
+      R"({"type":"object","properties":{
+        "limit":{"type":"integer","description":"Maximum number of issues, default 100"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto limit = args["limit"].toInt(100);
+        if (limit < 1)
+        {
+          return errorResult("'limit' must be positive");
+        }
+        const auto validators = map.worldNode().registeredValidators();
+        auto issues = QJsonArray{};
+        auto total = 0;
+        for (auto* node :
+             mdl::collectDescendants(std::vector<mdl::Node*>{&map.worldNode()}))
+        {
+          for (const auto* issue : node->issues(validators))
+          {
+            if (!issue->hidden() && total++ < limit)
+            {
+              issues.append(
+                QJsonObject{
+                  {"node", describe(map, *node)},
+                  {"issue", qs(issue->description())},
+                });
+            }
+          }
+        }
+        return jsonResult({{"issues", issues}, {"total", total}});
       },
       Kind::ReadOnly,
     },

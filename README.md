@@ -34,7 +34,7 @@ The tools act on the map in the front window. Each call is a single step in the 
 
 | Area | Tools |
 |---|---|
-| Inspect | `get_map_info` (including groups), `list_entities`, `list_brushes` (filter by box or material, optionally with exact faces), `list_materials`, `list_entity_definitions` |
+| Inspect | `get_map_info` (including groups), `list_entities`, `list_brushes` (filter by box or material, optionally with exact faces), `list_materials`, `list_entity_definitions`, `probe` (floor, ceiling, headroom and whether the player fits at a point), `list_issues` (the editor's issue browser) |
 | Select | `select` (all, none, invert, classname, material, group, everything inside a box), `group_selection`, `ungroup_selection`, `open_group`, `close_group` |
 | Build | `build_voids` (rooms from their air space, see below), `carve_opening` (doors and windows), `create_shape` (stairs, ramp, cylinder, cone, sphere, pipe, arch), `create_box_brush`, `create_brush_from_points`, `create_entity` |
 | Edit | `set_entity_property`, `set_material`, `set_face_materials` (by face direction), `translate_selection`, `rotate_selection`, `scale_selection`, `duplicate_selection`, `delete_selection`, `csg` (merge, subtract, intersect, hollow with a wall thickness) |

@@ -248,12 +248,20 @@ std::optional<vm::vec3d> transformationCenter(const mdl::Map& map, const Args& a
 
 // Tools
 
+enum class Kind
+{
+  ReadOnly,
+  Additive,
+  Destructive,
+};
+
 struct Tool
 {
   const char* name;
   const char* description;
   const char* inputSchema;
   std::function<QJsonObject(MapWindow&, const Args&)> call;
+  Kind kind = Kind::Destructive;
 };
 
 const std::vector<Tool>& tools()
@@ -287,6 +295,7 @@ const std::vector<Tool>& tools()
           {"redo", redoName ? QJsonValue{qs(*redoName)} : QJsonValue{}},
         });
       },
+      Kind::ReadOnly,
     },
     {
       "list_entities",
@@ -330,6 +339,7 @@ const std::vector<Tool>& tools()
         }
         return jsonResult({{"total", total}, {"entities", entities}});
       },
+      Kind::ReadOnly,
     },
     {
       "list_brushes",
@@ -387,6 +397,7 @@ const std::vector<Tool>& tools()
         }
         return jsonResult({{"total", total}, {"brushes", brushes}});
       },
+      Kind::ReadOnly,
     },
     {
       "select",
@@ -462,6 +473,7 @@ const std::vector<Tool>& tools()
         }
         return jsonResult(selectionInfo(map));
       },
+      Kind::Additive,
     },
     {
       "create_box_brush",
@@ -510,6 +522,7 @@ const std::vector<Tool>& tools()
         transaction.commit();
         return jsonResult(selectionInfo(map));
       },
+      Kind::Additive,
     },
     {
       "create_entity",
@@ -576,6 +589,7 @@ const std::vector<Tool>& tools()
         transaction.commit();
         return jsonResult(selectionInfo(map));
       },
+      Kind::Additive,
     },
     {
       "set_entity_property",
@@ -690,6 +704,7 @@ const std::vector<Tool>& tools()
         mdl::duplicateSelectedNodes(map);
         return jsonResult(selectionInfo(map));
       },
+      Kind::Additive,
     },
     {
       "delete_selection",
@@ -845,6 +860,7 @@ const std::vector<Tool>& tools()
         }
         return jsonResult(cameraInfo(camera));
       },
+      Kind::ReadOnly,
     },
     {
       "screenshot",
@@ -870,9 +886,17 @@ const std::vector<Tool>& tools()
            }}},
         };
       },
+      Kind::ReadOnly,
     },
   };
   return tools;
+}
+
+const Tool* findTool(const QString& name)
+{
+  const auto it =
+    std::ranges::find_if(tools(), [&](const auto& tool) { return name == tool.name; });
+  return it != tools().end() ? &*it : nullptr;
 }
 
 /** Adds the "box" definition that schemas reference as #/$defs/box. */
@@ -913,9 +937,8 @@ QJsonArray toolList()
 QJsonObject callTool(AppController& appController, const QJsonObject& params)
 {
   const auto name = params["name"].toString();
-  const auto it =
-    std::ranges::find_if(tools(), [&](const auto& tool) { return name == tool.name; });
-  if (it == tools().end())
+  const auto* tool = findTool(name);
+  if (!tool)
   {
     return errorResult("Unknown tool: " + name);
   }
@@ -929,10 +952,8 @@ QJsonObject callTool(AppController& appController, const QJsonObject& params)
   // Requests are handled from the event loop, which also runs while the user drags with a
   // tool (an open transaction) or a modal dialog is up. Editing then would nest into the
   // user's transaction (and be lost if it is cancelled) or trip undo's preconditions.
-  static const auto readOnlyTools = QStringList{
-    "get_map_info", "list_entities", "list_brushes", "set_camera", "screenshot"};
   if (
-    !readOnlyTools.contains(name)
+    tool->kind != Kind::ReadOnly
     && (window->document().map().isTransactionActive() || QApplication::activeModalWidget()))
   {
     return errorResult(
@@ -942,7 +963,7 @@ QJsonObject callTool(AppController& appController, const QJsonObject& params)
 
   try
   {
-    return it->call(*window, params["arguments"].toObject());
+    return tool->call(*window, params["arguments"].toObject());
   }
   catch (const std::exception& e)
   {

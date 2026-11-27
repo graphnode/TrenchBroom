@@ -42,6 +42,7 @@
 #include "gl/PerspectiveCamera.h"
 #include "gl/Texture.h"
 #include "mdl/Brush.h"
+#include "mdl/BrushBuilder.h"
 #include "mdl/BrushFace.h"
 #include "mdl/BrushNode.h"
 #include "mdl/EditorContext.h"
@@ -62,6 +63,7 @@
 #include "mdl/Map_Groups.h"
 #include "mdl/Map_Nodes.h"
 #include "mdl/Map_Selection.h"
+#include "mdl/NodeContents.h"
 #include "mdl/NodeQueries.h"
 #include "mdl/PropertyDefinition.h"
 #include "mdl/Selection.h"
@@ -88,6 +90,7 @@
 #include <cmath>
 #include <exception>
 #include <functional>
+#include <map>
 #include <optional>
 #include <variant>
 
@@ -309,6 +312,150 @@ bool hasVolume(const vm::bbox3d& box)
 {
   return boxesOverlap(box, box);
 }
+
+mdl::BrushBuilder brushBuilder(const mdl::Map& map)
+{
+  const auto& config = map.gameInfo().gameConfig.faceAttribsConfig;
+  return {
+    map.worldNode().mapFormat(),
+    map.worldBounds(),
+    config.defaultUvAttributes,
+    config.defaultSurfaceAttributes};
+}
+
+/** Unwraps a result, appending its error to 'errors' on failure. */
+template <typename T>
+std::optional<T> unwrap(Result<T> result, QStringList& errors)
+{
+  return std::move(result)
+         | kdl::transform([](T value) { return std::optional{std::move(value)}; })
+         | kdl::transform_error([&](const auto& e) {
+             errors.append(qs(e.msg));
+             return std::optional<T>{};
+           })
+         | kdl::value();
+}
+
+// committing fails when the change can't be propagated to linked groups
+const auto CommitError =
+  QString{"The change could not be applied to the linked copies of a group"};
+
+/** Adds brushes where new objects go and selects them. */
+QJsonObject addBrushes(
+  mdl::Map& map, std::vector<mdl::Brush> brushes, const std::string& commandName)
+{
+  auto nodes = std::vector<std::unique_ptr<mdl::Node>>{};
+  for (auto& brush : brushes)
+  {
+    nodes.push_back(std::make_unique<mdl::BrushNode>(std::move(brush)));
+  }
+
+  auto transaction = mdl::Transaction{map, commandName};
+  mdl::deselectAll(map);
+  const auto added = mdl::addNodes(map, mdl::parentForNodes(map), std::move(nodes));
+  if (added.empty())
+  {
+    transaction.cancel();
+    return errorResult("Could not add brushes");
+  }
+  mdl::selectNodes(map, added);
+  return transaction.commit() ? jsonResult(selectionInfo(map)) : errorResult(CommitError);
+}
+
+// Face materials: a material name for all faces, or names keyed by face direction
+
+using FaceMaterials = std::map<QString, std::string>;
+
+constexpr auto FaceKeys =
+  std::array{"top", "bottom", "sides", "+x", "-x", "+y", "-y", "default"};
+
+/** The direction key for a face; slopes up to 45 degrees count as top or bottom. */
+QString faceKey(const vm::vec3d& normal)
+{
+  const auto x = std::abs(normal.x()), y = std::abs(normal.y()), z = std::abs(normal.z());
+  if (z >= x && z >= y)
+  {
+    return normal.z() > 0 ? "top" : "bottom";
+  }
+  if (x >= y)
+  {
+    return normal.x() > 0 ? "+x" : "-x";
+  }
+  return normal.y() > 0 ? "+y" : "-y";
+}
+
+const std::string* materialFor(const FaceMaterials& materials, const vm::vec3d& normal)
+{
+  const auto key = faceKey(normal);
+  const auto side = key.size() == 2 ? QString{"sides"} : key;
+  for (const auto& candidate : {key, side, QString{"default"}})
+  {
+    if (const auto it = materials.find(candidate); it != materials.end())
+    {
+      return &it->second;
+    }
+  }
+  return nullptr;
+}
+
+/**
+ * Reads a material given as a name or as {direction: name}. 'fallback', if not empty,
+ * applies to faces that no key matches.
+ */
+std::optional<FaceMaterials> readFaceMaterials(
+  const QJsonValue& value, const std::string& fallback)
+{
+  auto result = FaceMaterials{};
+  if (!fallback.empty())
+  {
+    result["default"] = fallback;
+  }
+  if (value.isUndefined() || value.isNull())
+  {
+    return result;
+  }
+  if (value.isString())
+  {
+    result["default"] = value.toString().toStdString();
+    return result;
+  }
+  if (!value.isObject())
+  {
+    return std::nullopt;
+  }
+  const auto object = value.toObject();
+  for (auto it = object.begin(); it != object.end(); ++it)
+  {
+    if (!it->isString() || !std::ranges::any_of(FaceKeys, [&](const char* key) {
+          return it.key() == key;
+        }))
+    {
+      return std::nullopt;
+    }
+    result[it.key()] = it->toString().toStdString();
+  }
+  return result;
+}
+
+std::string defaultMaterial(const FaceMaterials& materials)
+{
+  const auto it = materials.find("default");
+  return it != materials.end() ? it->second : std::string{};
+}
+
+void applyFaceMaterials(mdl::Brush& brush, const FaceMaterials& materials)
+{
+  for (auto& face : brush.faces())
+  {
+    if (const auto* material = materialFor(materials, face.normal()))
+    {
+      face.setMaterialName(*material);
+    }
+  }
+}
+
+const auto MaterialError = QString{
+  "'material' must be a material name or {top|bottom|sides|+x|-x|+y|-y|default: name}"};
 
 // Orthographic plan views
 
@@ -915,49 +1062,37 @@ const std::vector<Tool>& tools()
     {
       "create_box_brush",
       "Creates an axis-aligned box brush and selects it. Uses the current material "
-      "unless "
-      "one is given.",
+      "unless one is given.",
       R"({"type":"object","required":["min","max"],"properties":{
         "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
-        "material":{"type":"string"}}})",
+        "material":{"$ref":"#/$defs/material"}}})",
       [](MapWindow& window, const Args& args) {
         auto& map = window.document().map();
-        const auto min = toVec3(args["min"]);
-        const auto max = toVec3(args["max"]);
-        if (
-          !min || !max || min->x() >= max->x() || min->y() >= max->y()
-          || min->z() >= max->z())
+        const auto bounds = toBBox(args);
+        if (!bounds || !hasVolume(*bounds))
         {
           return errorResult(
             "'min' and 'max' must be [x,y,z] with min < max on every axis");
         }
-
-        auto points = std::vector<vm::vec3d>{};
-        for (size_t i = 0; i < 8; ++i)
+        const auto materials =
+          readFaceMaterials(args["material"], map.currentMaterialName());
+        if (!materials)
         {
-          points.emplace_back(
-            (i & 1) ? max->x() : min->x(),
-            (i & 2) ? max->y() : min->y(),
-            (i & 4) ? max->z() : min->z());
+          return errorResult(MaterialError);
         }
 
-        auto transaction = mdl::Transaction{map, "Create Brush"};
-        if (!mdl::createBrush(map, points))
+        auto errors = QStringList{};
+        auto brush = unwrap(
+          brushBuilder(map).createCuboid(*bounds, defaultMaterial(*materials)), errors);
+        if (!brush)
         {
-          transaction.cancel();
-          return errorResult("Could not create brush");
+          return errorResult("Could not create brush: " + errors.join("; "));
         }
-        if (
-          args.contains("material")
-          && !mdl::setBrushFaceAttributes(
-            map, {.materialName = args["material"].toString().toStdString()}))
-        {
-          transaction.cancel();
-          return errorResult("Could not apply material");
-        }
-        transaction.commit();
-        return jsonResult(selectionInfo(map));
+        applyFaceMaterials(*brush, *materials);
+        auto brushes = std::vector<mdl::Brush>{};
+        brushes.push_back(std::move(*brush));
+        return addBrushes(map, std::move(brushes), "Create Brush");
       },
       Kind::Additive,
     },
@@ -1444,6 +1579,43 @@ const std::vector<Tool>& tools()
       Kind::ReadOnly,
     },
     {
+      "set_face_materials",
+      "Sets materials by face direction on the selected brushes, including brushes in "
+      "selected groups. Each face counts as the axis closest to its normal, so slopes up "
+      "to 45 degrees are top or bottom. Keys: top, bottom, +x, -x, +y, -y, sides (all "
+      "four horizontal directions) and default (any face no other key matches); the "
+      "most specific key wins and unmatched faces keep their material.",
+      R"({"type":"object","required":["materials"],"properties":{
+        "materials":{"type":"object","properties":{
+          "top":{"type":"string"},"bottom":{"type":"string"},"sides":{"type":"string"},
+          "+x":{"type":"string"},"-x":{"type":"string"},"+y":{"type":"string"},"-y":{"type":"string"},
+          "default":{"type":"string"}}}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto materials = readFaceMaterials(args["materials"], "");
+        if (!materials || !args["materials"].isObject() || materials->empty())
+        {
+          return errorResult(
+            "'materials' must be {top|bottom|sides|+x|-x|+y|-y|default: name}");
+        }
+        const auto& nodes = map.selection().allBrushes();
+        if (nodes.empty())
+        {
+          return errorResult("No brushes selected");
+        }
+        auto updates = std::vector<std::pair<mdl::Node*, mdl::NodeContents>>{};
+        for (auto* node : nodes)
+        {
+          auto brush = node->brush();
+          applyFaceMaterials(brush, *materials);
+          updates.emplace_back(node, mdl::NodeContents{std::move(brush)});
+        }
+        return boolResult(
+          mdl::updateNodeContents(map, "Set Face Materials", std::move(updates)),
+          "Could not set materials");
+      },
+    },
+    {
       "group_selection",
       "Groups the selected objects under a name. Groups are saved in the map and label "
       "parts such as rooms; select one with select mode 'group'. Clicking a group "
@@ -1530,8 +1702,8 @@ const Tool* findTool(const QString& name)
   return it != tools().end() ? &*it : nullptr;
 }
 
-/** Adds the "box" definition that schemas reference as #/$defs/box. */
-QJsonObject withBoxDef(QJsonObject schema)
+/** Adds the definitions that schemas reference as #/$defs/... */
+QJsonObject withDefs(QJsonObject schema)
 {
   static const auto vec3 = QJsonObject{
     {"type", "array"},
@@ -1546,6 +1718,13 @@ QJsonObject withBoxDef(QJsonObject schema)
        {"required", QJsonArray{"min", "max"}},
        {"properties", QJsonObject{{"min", vec3}, {"max", vec3}}},
      }},
+    {"material",
+     QJsonObject{
+       {"type", QJsonArray{"string", "object"}},
+       {"description",
+        "A material name, or names by face direction: "
+        "{top, bottom, sides, +x, -x, +y, -y, default}"},
+     }},
   };
   return schema;
 }
@@ -1559,7 +1738,7 @@ QJsonArray toolList()
       QJsonObject{
         {"name", tool.name},
         {"description", tool.description},
-        {"inputSchema", withBoxDef(QJsonDocument::fromJson(tool.inputSchema).object())},
+        {"inputSchema", withDefs(QJsonDocument::fromJson(tool.inputSchema).object())},
         {"annotations",
          QJsonObject{
            {"readOnlyHint", tool.kind == Kind::ReadOnly},

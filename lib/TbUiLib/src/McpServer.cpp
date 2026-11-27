@@ -115,7 +115,8 @@ constexpr auto Instructions =
   "'fill'), add stairs, "
   "arches and details with create_shape, cut doors with carve_opening, texture with "
   "set_face_materials, and check the result with render_view (exact labelled plans) "
-  "and screenshot after set_camera. batch makes several calls one undo step. While "
+  "and screenshot (which can look from anywhere without moving the user's view). "
+  "batch makes several calls one undo step. While "
   "a group is open (open_group), everything created goes into it.";
 
 constexpr auto SupportedProtocolVersions = std::array{
@@ -651,6 +652,34 @@ bool enclosed(const vm::vec3d& point, const std::vector<vm::bbox3d>& walls)
     }
   }
   return true;
+}
+
+/** Points the camera from 'position' (default: where it is) at 'target', if given. */
+std::optional<QString> aimCamera(gl::Camera& camera, const Args& args)
+{
+  const auto position = args.contains("position")
+                          ? toVec3(args["position"])
+                          : std::optional{vm::vec3d{camera.position()}};
+  const auto target = args.contains("target") ? toVec3(args["target"]) : std::nullopt;
+  if (!position || (args.contains("target") && !target))
+  {
+    return "'position' and 'target' must be [x,y,z]";
+  }
+  if (target && vm::squared_length(*target - *position) == 0.0)
+  {
+    return "'target' must differ from the camera position";
+  }
+
+  camera.moveTo(vm::vec3f{*position});
+  if (target)
+  {
+    // looking straight up or down needs a different up vector
+    const auto direction = vm::normalize(*target - *position);
+    const auto up =
+      std::abs(direction.z()) > 0.99 ? vm::vec3f{0, 1, 0} : vm::vec3f{0, 0, 1};
+    camera.lookAt(vm::vec3f{*target}, up);
+  }
+  return std::nullopt;
 }
 
 struct RoomMaterials
@@ -1615,8 +1644,10 @@ const std::vector<Tool>& tools()
     },
     {
       "set_camera",
-      "Moves the 3D view's camera. Give 'position' and/or 'target' (a point to look at), "
-      "or set 'focus_selection' to frame the selection. Returns the new camera.",
+      "Moves the 3D view's camera, which is the user's view. Give 'position' and/or "
+      "'target' (a point to look at), or set 'focus_selection' to frame the selection. "
+      "Returns the new camera. To only take a look, give the camera to screenshot "
+      "instead.",
       R"({"type":"object","properties":{
         "position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "target":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
@@ -1639,28 +1670,9 @@ const std::vector<Tool>& tools()
           return jsonResult(cameraInfo(camera));
         }
 
-        const auto position = args.contains("position")
-                                ? toVec3(args["position"])
-                                : std::optional{vm::vec3d{camera.position()}};
-        const auto target =
-          args.contains("target") ? toVec3(args["target"]) : std::nullopt;
-        if (!position || (args.contains("target") && !target))
+        if (const auto error = aimCamera(camera, args))
         {
-          return errorResult("'position' and 'target' must be [x,y,z]");
-        }
-        if (target && vm::squared_length(*target - *position) == 0.0)
-        {
-          return errorResult("'target' must differ from the camera position");
-        }
-
-        camera.moveTo(vm::vec3f{*position});
-        if (target)
-        {
-          // looking straight up or down needs a different up vector
-          const auto direction = vm::normalize(*target - *position);
-          const auto up =
-            std::abs(direction.z()) > 0.99 ? vm::vec3f{0, 1, 0} : vm::vec3f{0, 0, 1};
-          camera.lookAt(vm::vec3f{*target}, up);
+          return errorResult(*error);
         }
         return jsonResult(cameraInfo(camera));
       },
@@ -1669,20 +1681,35 @@ const std::vector<Tool>& tools()
     {
       "screenshot",
       "Returns a PNG of the 3D view, to check the result of changes, with the camera it "
-      "was taken from. render_view gives exact top and side plans.",
-      R"({"type":"object","properties":{}})",
-      [](MapWindow& window, const Args&) {
+      "was taken from. Give 'position' and/or 'target' (a point to look at) to take it "
+      "from there without moving the user's view. render_view gives exact top and side "
+      "plans.",
+      R"({"type":"object","properties":{
+        "position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "target":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})",
+      [](MapWindow& window, const Args& args) {
         auto* view = view3D(window);
         if (!view || !view->isVisible())
         {
           return errorResult("The 3D view is not visible");
         }
-        const auto& camera = view->perspectiveCamera();
+        // grabFramebuffer renders offscreen right away, so the user's camera can be
+        // borrowed for the shot and put back before the view next paints on screen
+        auto& camera = view->perspectiveCamera();
+        const auto position = camera.position();
+        const auto direction = camera.direction();
+        const auto up = camera.up();
+        if (const auto error = aimCamera(camera, args))
+        {
+          return errorResult(*error);
+        }
         auto info = cameraInfo(camera);
         info["fov"] = camera.fov();
+        const auto image = view->grabFramebuffer();
+        camera.moveTo(position);
+        camera.setDirection(direction, up);
         return QJsonObject{
-          {"content",
-           QJsonArray{imageContent(view->grabFramebuffer()), jsonContent(info)}},
+          {"content", QJsonArray{imageContent(image), jsonContent(info)}},
         };
       },
       Kind::ReadOnly,

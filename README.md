@@ -38,7 +38,7 @@ The tools act on the map in the front window. Each call is a single step in the 
 | Select | `select` (all, none, invert, classname, material, group, everything inside a box), `group_selection`, `ungroup_selection`, `open_group`, `close_group` |
 | Build | `build_voids` (rooms from their air space, see below), `carve_opening` (doors and windows), `create_shape` (stairs, ramp, cylinder, cone, sphere, pipe, arch), `create_box_brush`, `create_brush_from_points`, `create_entity` |
 | Edit | `set_entity_property`, `set_material`, `set_face_materials` (by face direction), `translate_selection`, `rotate_selection`, `scale_selection`, `duplicate_selection`, `delete_selection`, `csg` (merge, subtract, intersect, hollow with a wall thickness) |
-| View | `render_view` (labelled top, front and side plans with a coordinate grid), `set_camera`, `screenshot` (PNG of the 3D view with its camera) |
+| View | `render_view` (labelled top, front and side plans with a coordinate grid), `set_camera`, `screenshot` (PNG of the 3D view, from its camera or from any point without moving the user's view) |
 | File | `batch`, `undo`, `redo`, `save` |
 
 `build_voids` takes the inside of each room or corridor and builds floor, ceiling and walls around it. The wall pieces butt together without overlapping, and voids in the same call that touch are connected. A room built later reuses existing walls instead of doubling them, and only cuts into existing brushes when asked to (`carve`), which also opens it into the room behind. Each room becomes a named group. Materials can be given per face direction (`top`, `bottom`, `sides`, `+x`, ...), with a separate material for outer faces that defaults to the game's caulk.

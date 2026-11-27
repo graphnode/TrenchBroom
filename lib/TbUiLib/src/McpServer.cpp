@@ -37,7 +37,10 @@
 #include <QUrl>
 
 #include "base/PreferenceManager.h"
+#include "gl/Material.h"
+#include "gl/MaterialManager.h"
 #include "gl/PerspectiveCamera.h"
+#include "gl/Texture.h"
 #include "mdl/Brush.h"
 #include "mdl/BrushFace.h"
 #include "mdl/BrushNode.h"
@@ -59,6 +62,7 @@
 #include "mdl/Map_Nodes.h"
 #include "mdl/Map_Selection.h"
 #include "mdl/NodeQueries.h"
+#include "mdl/PropertyDefinition.h"
 #include "mdl/Selection.h"
 #include "mdl/Transaction.h"
 #include "mdl/UpdateBrushFaceAttributes.h"
@@ -84,6 +88,7 @@
 #include <exception>
 #include <functional>
 #include <optional>
+#include <variant>
 
 namespace tb::ui
 {
@@ -567,6 +572,84 @@ QJsonObject renderView(
        }),
      }},
   };
+}
+
+QJsonObject entityDefinitionDetails(const mdl::EntityDefinition& definition)
+{
+  static constexpr auto typeNames = std::array{
+    "link_target",
+    "link_source",
+    "string",
+    "boolean",
+    "integer",
+    "float",
+    "choice",
+    "flags",
+    "origin",
+    "input",
+    "output",
+    "color",
+    "color",
+    "color",
+    "unknown",
+  };
+  static_assert(typeNames.size() == std::variant_size_v<mdl::PropertyValueType>);
+
+  auto properties = QJsonArray{};
+  for (const auto& property : definition.propertyDefinitions)
+  {
+    auto entry = QJsonObject{
+      {"key", qs(property.key)},
+      {"type", typeNames[property.valueType.index()]},
+    };
+    if (!property.shortDescription.empty())
+    {
+      entry["description"] = qs(property.shortDescription);
+    }
+    if (const auto value = mdl::PropertyDefinition::defaultValue(property))
+    {
+      entry["default"] = qs(*value);
+    }
+    if (
+      const auto* choice =
+        std::get_if<mdl::PropertyValueTypes::Choice>(&property.valueType))
+    {
+      auto options = QJsonArray{};
+      for (const auto& option : choice->options)
+      {
+        options.append(
+          QJsonObject{
+            {"value", qs(option.value)}, {"description", qs(option.description)}});
+      }
+      entry["options"] = options;
+    }
+    if (
+      const auto* flags =
+        std::get_if<mdl::PropertyValueTypes::Flags>(&property.valueType))
+    {
+      auto values = QJsonArray{};
+      for (const auto& flag : flags->flags)
+      {
+        values.append(
+          QJsonObject{{"value", flag.value}, {"description", qs(flag.shortDescription)}});
+      }
+      entry["flags"] = values;
+    }
+    properties.append(entry);
+  }
+
+  auto result = QJsonObject{
+    {"classname", qs(definition.name)},
+    {"type",
+     mdl::getType(definition) == mdl::EntityDefinitionType::Point ? "point" : "brush"},
+    {"description", qs(definition.description)},
+    {"properties", properties},
+  };
+  if (const auto* point = mdl::getPointEntityDefinition(&definition))
+  {
+    result["bounds"] = toJson(point->bounds);
+  }
+  return result;
 }
 
 // Tools
@@ -1239,6 +1322,93 @@ const std::vector<Tool>& tools()
           *view,
           region,
           std::clamp(args["size"].toInt(1024), 256, 2048));
+      },
+      Kind::ReadOnly,
+    },
+    {
+      "list_materials",
+      "Lists the materials (textures) available to the map, with their collection and "
+      "size in pixels.",
+      R"({"type":"object","properties":{
+        "filter":{"type":"string","description":"Only names containing this text, ignoring case"},
+        "limit":{"type":"integer","description":"Maximum number of materials, default 200"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto filter = args["filter"].toString();
+        const auto limit = args["limit"].toInt(200);
+        auto materials = QJsonArray{};
+        auto total = 0;
+        for (const auto* material : map.materialManager().materials())
+        {
+          const auto name = qs(material->name());
+          if (!filter.isEmpty() && !name.contains(filter, Qt::CaseInsensitive))
+          {
+            continue;
+          }
+          if (total++ < limit)
+          {
+            auto entry =
+              QJsonObject{{"name", name}, {"collection", qs(material->collectionName())}};
+            if (const auto* texture = gl::getTexture(material))
+            {
+              entry["width"] = qsizetype(texture->width());
+              entry["height"] = qsizetype(texture->height());
+            }
+            materials.append(entry);
+          }
+        }
+        return jsonResult({{"total", total}, {"materials", materials}});
+      },
+      Kind::ReadOnly,
+    },
+    {
+      "list_entity_definitions",
+      "Lists the entity classes the game defines. With 'classname', returns that class "
+      "in full: description, size, properties with their types, defaults, choices and "
+      "spawnflags.",
+      R"({"type":"object","properties":{
+        "classname":{"type":"string","description":"Return the full definition of this class"},
+        "filter":{"type":"string","description":"Only classnames containing this text, ignoring case"},
+        "type":{"type":"string","enum":["point","brush"]},
+        "limit":{"type":"integer","description":"Maximum number of classes, default 200"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& manager = window.document().map().entityDefinitionManager();
+        if (args.contains("classname"))
+        {
+          const auto classname = args["classname"].toString();
+          const auto* definition = manager.definition(classname.toStdString());
+          return definition ? jsonResult(entityDefinitionDetails(*definition))
+                            : errorResult("No entity definition for '" + classname + "'");
+        }
+
+        const auto filter = args["filter"].toString();
+        const auto type = args["type"].toString();
+        const auto limit = args["limit"].toInt(200);
+        auto definitions = QJsonArray{};
+        auto total = 0;
+        for (const auto& definition : manager.definitions())
+        {
+          const auto name = qs(definition.name);
+          const auto definitionType =
+            mdl::getType(definition) == mdl::EntityDefinitionType::Point ? "point"
+                                                                         : "brush";
+          if (
+            (!filter.isEmpty() && !name.contains(filter, Qt::CaseInsensitive))
+            || (!type.isEmpty() && type != definitionType))
+          {
+            continue;
+          }
+          if (total++ < limit)
+          {
+            definitions.append(
+              QJsonObject{
+                {"classname", name},
+                {"type", definitionType},
+                {"description", qs(definition.description).section('\n', 0, 0).left(120)},
+              });
+          }
+        }
+        return jsonResult({{"total", total}, {"definitions", definitions}});
       },
       Kind::ReadOnly,
     },

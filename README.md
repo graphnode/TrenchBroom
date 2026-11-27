@@ -43,7 +43,7 @@ The tools act on the map in the front window. Each call is a single step in the 
 
 `build_voids` takes the inside of each room or corridor and builds floor, ceiling and walls around it. The wall pieces butt together without overlapping, and voids in the same call that touch are connected. A room built later reuses existing walls instead of doubling them, and only cuts into existing brushes when asked to (`carve`), which also opens it into the room behind. Each room becomes a named group. Materials can be given per face direction (`top`, `bottom`, `sides`, `+x`, ...), with a separate material for outer faces that defaults to the game's caulk.
 
-The server also tells agents the suggested workflow on connect, and `get_map_info` reports the player's size from the game's player start, so agents scale rooms and doors to the game. `build_voids` can also fill each room with a brush entity (`fill`), for games that mark open space with one.
+The server also tells agents the suggested workflow on connect, and `get_map_info` reports the player's size from the game's player start, so agents scale rooms and doors to the game. `build_voids` and `carve_opening` can also fill each room or opening with a brush entity (`fill`), for games that mark open space with one.
 
 ### Security
 

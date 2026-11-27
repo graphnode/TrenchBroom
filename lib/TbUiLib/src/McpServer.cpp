@@ -52,6 +52,7 @@
 #include "mdl/EntityDefinitionManager.h"
 #include "mdl/EntityNode.h"
 #include "mdl/EntityNodeBase.h"
+#include "mdl/EntityProperties.h"
 #include "mdl/GameConfig.h"
 #include "mdl/GameInfo.h"
 #include "mdl/Group.h"
@@ -680,6 +681,54 @@ std::optional<QString> aimCamera(gl::Camera& camera, const Args& args)
     camera.lookAt(vm::vec3f{*target}, up);
   }
   return std::nullopt;
+}
+
+// Filling: some games mark open space or volumes with a brush entity
+
+struct Fill
+{
+  const mdl::EntityDefinition* definition = nullptr;
+  std::string material;
+};
+
+/** Reads 'fill'; false if it is given but names no brush entity of the game. */
+bool readFill(mdl::Map& map, const Args& args, Fill& fill)
+{
+  if (!args.contains("fill"))
+  {
+    return true;
+  }
+  fill.definition = map.entityDefinitionManager().definition(
+    args["fill"]["classname"].toString().toStdString());
+  fill.material =
+    args["fill"]["material"].toString(qs(map.currentMaterialName())).toStdString();
+  return fill.definition
+         && fill.definition->name != mdl::EntityPropertyValues::WorldspawnClassname
+         && mdl::getType(*fill.definition) == mdl::EntityDefinitionType::Brush;
+}
+
+const auto FillError =
+  QString{"'fill' needs the classname of a brush entity the game defines"};
+
+/** Fills a box with a brush entity of the fill's class; nullptr if that fails. */
+mdl::Node* addFill(mdl::Map& map, const vm::bbox3d& bounds, const Fill& fill)
+{
+  auto errors = QStringList{};
+  auto brush = unwrap(brushBuilder(map).createCuboid(bounds, fill.material), errors);
+  auto* node = brush ? mdl::addNode(
+                         map,
+                         mdl::parentForNodes(map),
+                         std::make_unique<mdl::BrushNode>(std::move(*brush)))
+                     : nullptr;
+  if (!node)
+  {
+    return nullptr;
+  }
+  mdl::deselectAll(map);
+  mdl::selectNodes(map, {node});
+  auto* entity = mdl::createBrushEntity(map, *fill.definition);
+  mdl::deselectAll(map);
+  return entity;
 }
 
 struct RoomMaterials
@@ -1908,19 +1957,11 @@ const std::vector<Tool>& tools()
                               ? materialArgs["outside"].toString().toStdString()
                               : caulkMaterial(map).value_or(materials.walls);
 
-        const auto* fillDefinition =
-          args.contains("fill") ? map.entityDefinitionManager().definition(
-                                    args["fill"]["classname"].toString().toStdString())
-                                : nullptr;
-        if (
-          args.contains("fill")
-          && (!fillDefinition || mdl::getType(*fillDefinition) != mdl::EntityDefinitionType::Brush))
+        auto fill = Fill{};
+        if (!readFill(map, args, fill))
         {
-          return errorResult(
-            "'fill' needs the classname of a brush entity the game defines");
+          return errorResult(FillError);
         }
-        const auto fillMaterial =
-          args["fill"]["material"].toString(qs(map.currentMaterialName())).toStdString();
 
         const auto builder = brushBuilder(map);
         auto errors = QStringList{};
@@ -2093,26 +2134,14 @@ const std::vector<Tool>& tools()
           }
           const auto count = qsizetype(nodes.size());
           auto added = mdl::addNodes(map, mdl::parentForNodes(map), std::move(nodes));
-          if (fillDefinition)
+          if (fill.definition)
           {
-            auto fill = unwrap(builder.createCuboid(voids[i], fillMaterial), errors);
-            auto* fillNode = fill ? mdl::addNode(
-                                      map,
-                                      mdl::parentForNodes(map),
-                                      std::make_unique<mdl::BrushNode>(std::move(*fill)))
-                                  : nullptr;
-            if (fillNode)
-            {
-              mdl::selectNodes(map, {fillNode});
-            }
-            auto* entity =
-              fillNode ? mdl::createBrushEntity(map, *fillDefinition) : nullptr;
+            auto* entity = addFill(map, voids[i], fill);
             if (!entity)
             {
               return fail("Could not fill '" + names[qsizetype(i)] + "'");
             }
             added.push_back(entity);
-            mdl::deselectAll(map);
           }
           if (!added.empty())
           {
@@ -2145,11 +2174,15 @@ const std::vector<Tool>& tools()
       "Cuts a box-shaped hole through every world brush it overlaps, including brushes "
       "in groups: a doorway or window through a wall, or a passage between rooms built "
       "separately. Brush entities are left alone. The new faces of the cut use "
-      "'material' (default: the current material).",
+      "'material' (default: the current material). 'fill' also fills the opening with "
+      "a brush entity, as build_voids does for rooms.",
       R"({"type":"object","required":["min","max"],"properties":{
         "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
-        "material":{"type":"string"}}})",
+        "material":{"type":"string"},
+        "fill":{"type":"object","required":["classname"],"properties":{
+          "classname":{"type":"string","description":"A brush entity class"},
+          "material":{"type":"string","description":"Default: the current material"}}}}})",
       [](MapWindow& window, const Args& args) {
         auto& map = window.document().map();
         const auto bounds = toBBox(args);
@@ -2157,6 +2190,11 @@ const std::vector<Tool>& tools()
         {
           return errorResult(
             "'min' and 'max' must be [x,y,z] with min < max on every axis");
+        }
+        auto fill = Fill{};
+        if (!readFill(map, args, fill))
+        {
+          return errorResult(FillError);
         }
         const auto material =
           args["material"].toString(qs(map.currentMaterialName())).toStdString();
@@ -2185,6 +2223,11 @@ const std::vector<Tool>& tools()
         {
           transaction.cancel();
           return errorResult("Could not carve: " + errors.join("; "));
+        }
+        if (fill.definition && !addFill(map, *bounds, fill))
+        {
+          transaction.cancel();
+          return errorResult("Could not fill the opening");
         }
         return transaction.commit() ? jsonResult({{"cut", qsizetype(hits.size())}})
                                     : errorResult(CommitError);

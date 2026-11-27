@@ -36,6 +36,7 @@
 #include <QTcpServer>
 #include <QUrl>
 
+#include "base/NotifierConnection.h"
 #include "base/PreferenceManager.h"
 #include "gl/Material.h"
 #include "gl/MaterialManager.h"
@@ -47,6 +48,7 @@
 #include "mdl/BrushNode.h"
 #include "mdl/CircleShape.h"
 #include "mdl/EditorContext.h"
+#include "mdl/EmptyPropertyValueValidator.h"
 #include "mdl/Entity.h"
 #include "mdl/EntityDefinition.h"
 #include "mdl/EntityDefinitionManager.h"
@@ -57,6 +59,7 @@
 #include "mdl/GameInfo.h"
 #include "mdl/Group.h"
 #include "mdl/GroupNode.h"
+#include "mdl/Issue.h"
 #include "mdl/Map.h"
 #include "mdl/MapFormat.h"
 #include "mdl/Map_Brushes.h"
@@ -96,6 +99,7 @@
 #include <map>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <variant>
 
 namespace tb::ui
@@ -118,7 +122,10 @@ constexpr auto Instructions =
   "set_face_materials, and check the result with render_view (exact labelled plans) "
   "and screenshot (which can look from anywhere without moving the user's view). "
   "batch makes several calls one undo step. While "
-  "a group is open (open_group), everything created goes into it.";
+  "a group is open (open_group), everything created goes into it.\n"
+  "Edits report the problems they cause (overlapping brushes, entities stuck in "
+  "brushes or each other, too little headroom for the player, editor issues); fix "
+  "them before moving on.";
 
 constexpr auto SupportedProtocolVersions = std::array{
   "2025-11-25",
@@ -161,6 +168,16 @@ QJsonObject boolResult(const bool success, const QString& failureMessage)
 QJsonArray toJson(const vm::vec3d& v)
 {
   return {v.x(), v.y(), v.z()};
+}
+
+QString pointText(const vm::vec3d& v)
+{
+  return QString{"[%1, %2, %3]"}.arg(v.x()).arg(v.y()).arg(v.z());
+}
+
+QString boundsText(const vm::bbox3d& bounds)
+{
+  return pointText(bounds.min) + "-" + pointText(bounds.max);
 }
 
 QJsonObject toJson(const vm::bbox3d& bounds)
@@ -337,17 +354,15 @@ std::vector<mdl::BrushNode*> structuralBrushNodes(mdl::Map& map)
 /** Describes where a brush lives, for error messages. */
 QString describe(const mdl::Map& map, const mdl::BrushNode& node)
 {
-  for (const auto* parent = node.parent(); parent; parent = parent->parent())
-  {
-    if (const auto* group = dynamic_cast<const mdl::GroupNode*>(parent))
-    {
-      return "a brush of group '" + qs(group->group().name()) + "'";
-    }
-  }
   const auto* entity = node.entity();
-  return entity && entity != &map.worldNode()
-           ? "a brush of " + qs(entity->entity().classname())
-           : QString{"a world brush"};
+  const auto* group = node.containingGroup();
+  if (entity && entity != &map.worldNode())
+  {
+    return "a brush of " + qs(entity->entity().classname())
+           + (group ? " in group '" + qs(group->group().name()) + "'" : QString{});
+  }
+  return group ? "a brush of group '" + qs(group->group().name()) + "'"
+               : QString{"a world brush"};
 }
 
 /** Whether two boxes share some volume (touching is not enough). */
@@ -1102,6 +1117,262 @@ QJsonObject entityDefinitionDetails(const mdl::EntityDefinition& definition)
     result["bounds"] = toJson(point->bounds);
   }
   return result;
+}
+
+// Problem reports: what an edit broke, checked on the nodes it added or changed
+
+std::vector<mdl::EntityNode*> pointEntityNodes(mdl::Map& map)
+{
+  auto result = std::vector<mdl::EntityNode*>{};
+  for (auto* node : mdl::collectDescendants(
+         std::vector<mdl::Node*>{&map.worldNode()},
+         [](const mdl::EntityNode& node) { return node.entity().pointEntity(); }))
+  {
+    result.push_back(static_cast<mdl::EntityNode*>(node));
+  }
+  return result;
+}
+
+QString describe(const mdl::EntityNode& node)
+{
+  return qs(node.entity().classname()) + " at " + pointText(node.entity().origin());
+}
+
+QString describe(const mdl::Map& map, const mdl::Node& node)
+{
+  if (const auto* brush = dynamic_cast<const mdl::BrushNode*>(&node))
+  {
+    return describe(map, *brush);
+  }
+  if (const auto* entity = dynamic_cast<const mdl::EntityNode*>(&node))
+  {
+    return describe(*entity);
+  }
+  if (const auto* group = dynamic_cast<const mdl::GroupNode*>(&node))
+  {
+    return "group '" + qs(group->group().name()) + "'";
+  }
+  return qs(node.name());
+}
+
+/** Whether a brush and a box share some volume (touching is not enough). */
+bool brushOverlapsBox(mdl::Map& map, const mdl::Brush& brush, const vm::bbox3d& box)
+{
+  if (!boxesOverlap(brush.bounds(), box))
+  {
+    return false;
+  }
+  auto errors = QStringList{};
+  const auto boxBrush = unwrap(brushBuilder(map).createCuboid(box, ""), errors);
+  return boxBrush && brushesOverlap(map, brush, *boxBrush);
+}
+
+/** The distance from a point to the nearest world brush surface in a direction. */
+std::optional<double> distanceToBrush(
+  mdl::Map& map, const vm::vec3d& point, const vm::vec3d& direction)
+{
+  auto nearest = std::optional<double>{};
+  const auto ray = vm::ray3d{point, direction};
+  for (const auto* node : structuralBrushNodes(map))
+  {
+    for (const auto& face : node->brush().faces())
+    {
+      if (const auto distance = face.intersectWithRay(ray))
+      {
+        nearest = nearest ? std::min(*nearest, *distance) : *distance;
+      }
+    }
+  }
+  return nearest;
+}
+
+bool insideBrush(mdl::Map& map, const vm::vec3d& point)
+{
+  return std::ranges::any_of(structuralBrushNodes(map), [&](const auto* node) {
+    return node->logicalBounds().contains(point) && node->brush().containsPoint(point);
+  });
+}
+
+/** Collects the nodes that are added or changed while it exists. */
+class ChangedNodes
+{
+public:
+  explicit ChangedNodes(mdl::Map& map)
+  {
+    const auto add = [&](const std::vector<mdl::Node*>& nodes) {
+      m_nodes.insert(nodes.begin(), nodes.end());
+    };
+    m_connections.push_back(map.nodesWereAddedNotifier.connect(add));
+    m_connections.push_back(map.nodesDidChangeNotifier.connect(add));
+    m_connections.push_back(
+      map.nodesWereRemovedNotifier.connect([&](const std::vector<mdl::Node*>& nodes) {
+        for (auto* node : nodes)
+        {
+          m_nodes.erase(node);
+        }
+      }));
+  }
+
+  /** The changed nodes that are still in the map, with their descendants. */
+  std::vector<mdl::Node*> nodes(const mdl::Map& map) const
+  {
+    auto inMap = std::vector<mdl::Node*>{};
+    for (auto* node : m_nodes)
+    {
+      const auto* root = node;
+      while (root->parent())
+      {
+        root = root->parent();
+      }
+      if (root == &map.worldNode())
+      {
+        inMap.push_back(node);
+      }
+    }
+    auto result = mdl::collectDescendants(inMap);
+    result.insert(result.end(), inMap.begin(), inMap.end());
+    return kdl::vec_sort_and_remove_duplicates(std::move(result));
+  }
+
+private:
+  // ponytail: a node freed during the call without being reported as removed would
+  // dangle; rolling back frees nodes, but tools that roll back fail, and failed calls
+  // aren't checked
+  std::set<mdl::Node*> m_nodes;
+  std::vector<NotifierConnection> m_connections;
+};
+
+/**
+ * Finds what the changed nodes broke: world brushes overlapping each other, point
+ * entities stuck in brushes or in each other, walkable surfaces with less headroom
+ * than the player is tall, and the editor's own issues.
+ */
+QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
+{
+  auto problems = QStringList{};
+  auto brushes = std::vector<const mdl::BrushNode*>{};
+  auto entities = std::vector<const mdl::EntityNode*>{};
+  for (const auto* node : changed)
+  {
+    if (const auto* brush = dynamic_cast<const mdl::BrushNode*>(node);
+        brush && brush->entity() == &map.worldNode())
+    {
+      brushes.push_back(brush);
+    }
+    else if (const auto* entity = dynamic_cast<const mdl::EntityNode*>(node);
+             entity && entity->entity().pointEntity())
+    {
+      entities.push_back(entity);
+    }
+  }
+
+  auto reported = std::set<std::pair<const void*, const void*>>{};
+  const auto report = [&](const void* a, const void* b, const QString& problem) {
+    if (reported.insert(std::minmax(a, b)).second)
+    {
+      problems.append(problem);
+    }
+  };
+  const auto stuck = [&](const mdl::EntityNode& entity, const mdl::BrushNode& brush) {
+    report(
+      &brush,
+      &entity,
+      describe(entity) + " is stuck in " + describe(map, brush) + " at "
+        + boundsText(brush.logicalBounds()));
+  };
+
+  const auto world = structuralBrushNodes(map);
+  const auto points = pointEntityNodes(map);
+  for (const auto* brush : brushes)
+  {
+    for (const auto* other : world)
+    {
+      if (other != brush && brushesOverlap(map, brush->brush(), other->brush()))
+      {
+        report(
+          brush,
+          other,
+          describe(map, *brush) + " at " + boundsText(brush->logicalBounds())
+            + " overlaps " + describe(map, *other) + " at "
+            + boundsText(other->logicalBounds()));
+      }
+    }
+    for (const auto* entity : points)
+    {
+      if (brushOverlapsBox(map, brush->brush(), entity->logicalBounds()))
+      {
+        stuck(*entity, *brush);
+      }
+    }
+  }
+  for (const auto* entity : entities)
+  {
+    for (const auto* brush : world)
+    {
+      if (brushOverlapsBox(map, brush->brush(), entity->logicalBounds()))
+      {
+        stuck(*entity, *brush);
+      }
+    }
+    for (const auto* other : points)
+    {
+      if (
+        other != entity && boxesOverlap(entity->logicalBounds(), other->logicalBounds()))
+      {
+        report(entity, other, describe(*entity) + " overlaps " + describe(*other));
+      }
+    }
+  }
+
+  // ponytail: headroom is measured above the centre of each walkable face only
+  if (const auto size = playerSize(map); size.isArray())
+  {
+    const auto height = size[2].toDouble();
+    for (const auto* brush : brushes)
+    {
+      for (const auto& face : brush->brush().faces())
+      {
+        const auto start = face.center() + vm::vec3d{0, 0, 0.01};
+        if (face.normal().z() < 0.7 || insideBrush(map, start))
+        {
+          continue;
+        }
+        if (const auto room = distanceToBrush(map, start, vm::vec3d{0, 0, 1});
+            room && *room + 0.01 < height)
+        {
+          report(
+            &face,
+            &face,
+            QString{"Only %1 units of headroom above %2 (the player is %3 tall)"}
+              .arg(*room + 0.01)
+              .arg(pointText(face.center()))
+              .arg(height));
+        }
+      }
+    }
+  }
+
+  // Empty values usually come from a class's defaults and are meant to stay empty;
+  // reporting them would only invite agents to make values up. list_issues still
+  // lists them. Nodes cache their issues for the validators first asked, so all of
+  // them are asked and the issues filtered here.
+  const auto validators = map.worldNode().registeredValidators();
+  const auto emptyValue = std::ranges::find_if(validators, [](const auto* validator) {
+    return dynamic_cast<const mdl::EmptyPropertyValueValidator*>(validator);
+  });
+  for (auto* node : changed)
+  {
+    for (const auto* issue : node->issues(validators))
+    {
+      if (
+        !issue->hidden()
+        && (emptyValue == validators.end() || issue->type() != (*emptyValue)->type()))
+      {
+        report(issue, issue, describe(map, *node) + ": " + qs(issue->description()));
+      }
+    }
+  }
+  return problems;
 }
 
 // Tools
@@ -2758,7 +3029,33 @@ QJsonObject callTool(AppController& appController, const QJsonObject& params)
 
   try
   {
-    return tool->call(*window, params["arguments"].toObject());
+    auto& map = window->document().map();
+    if (tool->kind == Kind::ReadOnly)
+    {
+      return tool->call(*window, params["arguments"].toObject());
+    }
+    const auto changed = ChangedNodes{map};
+    auto result = tool->call(*window, params["arguments"].toObject());
+    if (result["isError"].toBool())
+    {
+      return result;
+    }
+    // capped so that a broken map doesn't flood the reply
+    constexpr auto maxProblems = 20;
+    auto problems = findProblems(map, changed.nodes(map));
+    if (!problems.isEmpty())
+    {
+      const auto total = problems.size();
+      problems = problems.mid(0, maxProblems);
+      if (total > maxProblems)
+      {
+        problems.append(QString{"... and %1 more"}.arg(total - maxProblems));
+      }
+      auto content = result["content"].toArray();
+      content.append(jsonContent({{"problems", QJsonArray::fromStringList(problems)}}));
+      result["content"] = content;
+    }
+    return result;
   }
   catch (const std::exception& e)
   {

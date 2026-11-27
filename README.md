@@ -45,6 +45,8 @@ The tools act on the map in the front window. Each call is a single step in the 
 
 The server also tells agents the suggested workflow on connect, and `get_map_info` reports the player's size from the game's player start, so agents scale rooms and doors to the game. `build_voids` and `carve_opening` can also fill each room or opening with a brush entity (`fill`), for games that mark open space with one.
 
+Every edit also reports the problems it causes, checked on what it added or changed: overlapping world brushes, entities stuck in brushes or in each other, walkable surfaces with less headroom than the player is tall, and new editor issues.
+
 ### Security
 
 The server is off by default and only accepts connections from this computer. It rejects requests from web pages by checking the `Origin` header. There is no authentication, so while the server is on, any local program can control the editor. `save` only writes absolute `.map` paths and never overwrites a file other than the map's own.

@@ -297,6 +297,15 @@ std::vector<mdl::GroupNode*> allGroupNodes(mdl::Map& map)
   return result;
 }
 
+/** World brushes, grouped or not: the map's structure, unlike brush entities. */
+std::vector<mdl::BrushNode*> structuralBrushNodes(mdl::Map& map)
+{
+  auto result = allBrushNodes(map);
+  std::erase_if(
+    result, [&](const auto* node) { return node->entity() != &map.worldNode(); });
+  return result;
+}
+
 /** Describes where a brush lives, for error messages. */
 QString describe(const mdl::Map& map, const mdl::BrushNode& node)
 {
@@ -1771,7 +1780,9 @@ const std::vector<Tool>& tools()
       "(wall pieces that would fall inside the air of a group it carves into are left "
       "out). Each void becomes a group named after it. Inner faces get floor/ceiling/"
       "walls materials, outer faces 'outside'. 'fill' also fills each void with a brush "
-      "entity, for games that mark open space or volumes with one.",
+      "entity, for games that mark open space or volumes with one. Only world brushes "
+      "count as walls; brush entities such as doors, triggers and volumes are left "
+      "alone.",
       R"({"type":"object","required":["voids"],"properties":{
         "voids":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","required":["min","max"],"properties":{
           "name":{"type":"string","description":"Group name, default room1, room2, ..."},
@@ -1857,7 +1868,7 @@ const std::vector<Tool>& tools()
         }
 
         auto hits = std::vector<mdl::BrushNode*>{};
-        for (auto* node : allBrushNodes(map))
+        for (auto* node : structuralBrushNodes(map))
         {
           if (std::ranges::any_of(voidBrushes, [&](const auto& brush) {
                 return brushesOverlap(map, node->brush(), brush);
@@ -1907,7 +1918,7 @@ const std::vector<Tool>& tools()
 
         // existing faces that now face into a void get the inner materials
         auto retextured = std::vector<std::pair<mdl::Node*, mdl::NodeContents>>{};
-        for (auto* node : allBrushNodes(map))
+        for (auto* node : structuralBrushNodes(map))
         {
           if (!std::ranges::any_of(voids, [&](const auto& v) {
                 return boxesOverlap(node->logicalBounds(), v.expand(1));
@@ -1938,14 +1949,14 @@ const std::vector<Tool>& tools()
 
         // existing brushes and earlier pieces are subtracted from each new piece
         auto subtrahends = voidPointers;
-        for (const auto* node : allBrushNodes(map))
+        for (const auto* node : structuralBrushNodes(map))
         {
           subtrahends.push_back(&node->brush());
         }
         // A piece inside the air of a room being carved into would seal the opening
         // again. Such a piece lies in that room's group and is walled in on all sides.
         auto walls = std::vector<vm::bbox3d>{};
-        for (const auto* node : allBrushNodes(map))
+        for (const auto* node : structuralBrushNodes(map))
         {
           walls.push_back(node->logicalBounds());
         }
@@ -2048,10 +2059,10 @@ const std::vector<Tool>& tools()
     },
     {
       "carve_opening",
-      "Cuts a box-shaped hole through every brush it overlaps, including brushes in "
-      "groups: a doorway or window through a wall, or a passage between rooms built "
-      "separately. The new faces of the cut use 'material' (default: the current "
-      "material).",
+      "Cuts a box-shaped hole through every world brush it overlaps, including brushes "
+      "in groups: a doorway or window through a wall, or a passage between rooms built "
+      "separately. Brush entities are left alone. The new faces of the cut use "
+      "'material' (default: the current material).",
       R"({"type":"object","required":["min","max"],"properties":{
         "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
@@ -2076,7 +2087,7 @@ const std::vector<Tool>& tools()
 
         auto hits = std::vector<mdl::BrushNode*>{};
         std::ranges::copy_if(
-          allBrushNodes(map), std::back_inserter(hits), [&](auto* node) {
+          structuralBrushNodes(map), std::back_inserter(hits), [&](auto* node) {
             return brushesOverlap(map, node->brush(), *cutter);
           });
         if (hits.empty())

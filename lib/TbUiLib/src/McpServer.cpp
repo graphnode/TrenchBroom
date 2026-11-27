@@ -45,6 +45,7 @@
 #include "mdl/BrushBuilder.h"
 #include "mdl/BrushFace.h"
 #include "mdl/BrushNode.h"
+#include "mdl/CircleShape.h"
 #include "mdl/EditorContext.h"
 #include "mdl/Entity.h"
 #include "mdl/EntityDefinition.h"
@@ -1577,6 +1578,232 @@ const std::vector<Tool>& tools()
         return jsonResult({{"total", total}, {"definitions", definitions}});
       },
       Kind::ReadOnly,
+    },
+    {
+      "create_shape",
+      "Creates a shape from brushes and selects it. Stairs and ramp run from 'from' (the "
+      "floor point at the foot, centre of the bottom edge) to 'to' (the top, centre of "
+      "the top edge); they must differ in height and along exactly one of x or y. Other "
+      "shapes fill the box 'min'/'max' around 'axis': cylinder, cone, sphere, pipe "
+      "(hollow cylinder) and arch (half pipe rising in the box, 'axis' is the passage "
+      "direction; 'spandrels' fills the corners above it to make a doorway block).",
+      R"({"type":"object","required":["type"],"properties":{
+        "type":{"type":"string","enum":["stairs","ramp","cylinder","cone","sphere","pipe","arch"]},
+        "from":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "to":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "width":{"type":"number","description":"Stairs and ramp width"},
+        "step_height":{"type":"number","description":"Target step height, default 16; the step count is rounded so steps are even"},
+        "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "axis":{"type":"string","enum":["x","y","z"],"description":"Default z"},
+        "sides":{"type":"integer","description":"Sides of round shapes, 3-64, default 16"},
+        "thickness":{"type":"number","description":"Pipe and arch wall thickness, default 16"},
+        "spandrels":{"type":"boolean"},
+        "material":{"$ref":"#/$defs/material"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto type = args["type"].toString();
+        const auto materials =
+          readFaceMaterials(args["material"], map.currentMaterialName());
+        if (!materials)
+        {
+          return errorResult(MaterialError);
+        }
+        const auto material = defaultMaterial(*materials);
+        const auto builder = brushBuilder(map);
+        auto errors = QStringList{};
+        auto brushes = std::vector<mdl::Brush>{};
+        const auto addOne = [&](Result<mdl::Brush> result) {
+          if (auto brush = unwrap(std::move(result), errors))
+          {
+            brushes.push_back(std::move(*brush));
+          }
+        };
+        const auto addMany = [&](Result<std::vector<mdl::Brush>> result) {
+          if (auto many = unwrap(std::move(result), errors))
+          {
+            std::ranges::move(*many, std::back_inserter(brushes));
+          }
+        };
+
+        if (type == "stairs" || type == "ramp")
+        {
+          auto from = toVec3(args["from"]);
+          auto to = toVec3(args["to"]);
+          const auto width = args["width"].toDouble();
+          if (!from || !to || width <= 0)
+          {
+            return errorResult("Needs 'from' and 'to' as [x,y,z] and a positive 'width'");
+          }
+          if (from->z() > to->z())
+          {
+            std::swap(*from, *to);
+          }
+          const auto delta = *to - *from;
+          const auto along =
+            std::abs(delta.x()) >= std::abs(delta.y()) ? size_t{0} : size_t{1};
+          const auto across = 1 - along;
+          if (delta[across] != 0 || delta[along] == 0 || delta.z() == 0)
+          {
+            return errorResult(
+              "'from' and 'to' must differ in height and along exactly one of x or y");
+          }
+          // a point a fraction of the way along the run, on one side, at a height
+          const auto point = [&](const double f, const double side, const double z) {
+            auto p = *from;
+            p[along] += f * delta[along];
+            p[across] += side * width / 2;
+            p[2] = z;
+            return p;
+          };
+
+          if (type == "ramp")
+          {
+            addOne(builder.createBrush(
+              std::vector<vm::vec3d>{
+                point(0, -1, from->z()),
+                point(0, 1, from->z()),
+                point(1, -1, from->z()),
+                point(1, 1, from->z()),
+                point(1, -1, to->z()),
+                point(1, 1, to->z())},
+              material));
+          }
+          else
+          {
+            const auto stepHeight = args["step_height"].toDouble(16);
+            if (stepHeight <= 0)
+            {
+              return errorResult("'step_height' must be positive");
+            }
+            const auto stepCount = std::round(delta.z() / stepHeight);
+            if (stepCount > 256)
+            {
+              return errorResult("That makes more than 256 steps; raise 'step_height'");
+            }
+            const auto steps = std::max(1, int(stepCount));
+            for (auto i = 0; i < steps; ++i)
+            {
+              const auto a = point(double(i) / steps, -1, from->z());
+              const auto b =
+                point(double(i + 1) / steps, 1, from->z() + delta.z() * (i + 1) / steps);
+              addOne(
+                builder.createCuboid(vm::bbox3d{vm::min(a, b), vm::max(a, b)}, material));
+            }
+          }
+        }
+        else
+        {
+          const auto bounds = toBBox(args);
+          if (!bounds || !hasVolume(*bounds))
+          {
+            return errorResult("Needs 'min' and 'max' with min < max on every axis");
+          }
+          const auto axisName = args["axis"].toString("z");
+          if (axisName != "x" && axisName != "y" && axisName != "z")
+          {
+            return errorResult("'axis' must be x, y or z");
+          }
+          const auto axis = axisName == "x"   ? vm::axis::x
+                            : axisName == "y" ? vm::axis::y
+                                              : vm::axis::z;
+          const auto sides = args["sides"].toInt(16);
+          const auto thickness = args["thickness"].toDouble(16);
+          if (sides < 3 || sides > 64 || thickness <= 0)
+          {
+            return errorResult("'sides' must be 3-64 and 'thickness' positive");
+          }
+          const auto circle = mdl::CircleShape{mdl::EdgeAlignedCircle{size_t(sides)}};
+
+          if (type == "cylinder")
+          {
+            addOne(builder.createCylinder(*bounds, circle, axis, material));
+          }
+          else if (type == "cone")
+          {
+            addOne(builder.createCone(*bounds, circle, axis, material));
+          }
+          else if (type == "sphere")
+          {
+            addOne(builder.createUvSphere(
+              *bounds, circle, size_t(std::max(2, sides / 2)), axis, material));
+          }
+          else if (type == "pipe")
+          {
+            addMany(
+              builder.createHollowCylinder(*bounds, thickness, circle, axis, material));
+          }
+          else if (type == "arch")
+          {
+            addMany(builder.createArch(*bounds, thickness, circle, axis, material));
+            if (args["spandrels"].toBool())
+            {
+              addMany(builder.createSpandrelForArch(
+                *bounds, thickness, circle, axis, material));
+            }
+          }
+          else
+          {
+            return errorResult("Unknown shape type: " + type);
+          }
+        }
+
+        if (!errors.isEmpty() || brushes.empty())
+        {
+          return errorResult("Could not create " + type + ": " + errors.join("; "));
+        }
+        for (auto& brush : brushes)
+        {
+          applyFaceMaterials(brush, *materials);
+        }
+        return addBrushes(map, std::move(brushes), ("Create " + type).toStdString());
+      },
+      Kind::Additive,
+    },
+    {
+      "create_brush_from_points",
+      "Creates one convex brush from the convex hull of the given points (at least 4, "
+      "not all on one plane) and selects it. Use for wedges, slopes and other shapes "
+      "that boxes and create_shape don't cover.",
+      R"({"type":"object","required":["points"],"properties":{
+        "points":{"type":"array","minItems":4,"items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},
+        "material":{"$ref":"#/$defs/material"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto materials =
+          readFaceMaterials(args["material"], map.currentMaterialName());
+        if (!materials)
+        {
+          return errorResult(MaterialError);
+        }
+        auto points = std::vector<vm::vec3d>{};
+        for (const auto& value : args["points"].toArray())
+        {
+          const auto point = toVec3(value);
+          if (!point)
+          {
+            return errorResult("Every point must be [x,y,z]");
+          }
+          points.push_back(*point);
+        }
+        if (points.size() < 4)
+        {
+          return errorResult("Need at least 4 points");
+        }
+
+        auto errors = QStringList{};
+        auto brush = unwrap(
+          brushBuilder(map).createBrush(points, defaultMaterial(*materials)), errors);
+        if (!brush)
+        {
+          return errorResult("Could not create brush: " + errors.join("; "));
+        }
+        applyFaceMaterials(*brush, *materials);
+        auto brushes = std::vector<mdl::Brush>{};
+        brushes.push_back(std::move(*brush));
+        return addBrushes(map, std::move(brushes), "Create Brush");
+      },
+      Kind::Additive,
     },
     {
       "set_face_materials",

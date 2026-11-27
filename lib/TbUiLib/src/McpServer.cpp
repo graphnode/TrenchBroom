@@ -1749,7 +1749,9 @@ const std::vector<Tool>& tools()
         auto* view = view3D(window);
         if (!view || !view->isVisible())
         {
-          return errorResult("The 3D view is not visible");
+          return errorResult(
+            "The 3D view is not visible (the window may be minimized or the view hidden "
+            "in the layout); ask the user to show it, or use render_view");
         }
         // grabFramebuffer renders offscreen right away, so the user's camera can be
         // borrowed for the shot and put back before the view next paints on screen

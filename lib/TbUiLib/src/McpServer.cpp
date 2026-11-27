@@ -929,6 +929,11 @@ QJsonArray toolList()
         {"name", tool.name},
         {"description", tool.description},
         {"inputSchema", withBoxDef(QJsonDocument::fromJson(tool.inputSchema).object())},
+        {"annotations",
+         QJsonObject{
+           {"readOnlyHint", tool.kind == Kind::ReadOnly},
+           {"destructiveHint", tool.kind == Kind::Destructive},
+         }},
       });
   }
   return result;

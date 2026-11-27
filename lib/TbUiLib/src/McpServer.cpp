@@ -105,6 +105,19 @@ namespace
 using Args = QJsonObject;
 using StatusCode = QHttpServerResponse::StatusCode;
 
+constexpr auto Instructions =
+  "Edits the map open in the TrenchBroom level editor. +z is up. How large a map unit "
+  "is differs between games: get_map_info reports the player's size from the game's "
+  "player start, so scale steps, doorways, corridors and rooms to it. Keep "
+  "coordinates on the grid.\n"
+  "Workflow: build rooms with build_voids by describing their air space (if the game "
+  "marks open space with a brush entity, see list_entity_definitions, pass it as "
+  "'fill'), add stairs, "
+  "arches and details with create_shape, cut doors with carve_opening, texture with "
+  "set_face_materials, and check the result with render_view (exact labelled plans) "
+  "and screenshot after set_camera. batch makes several calls one undo step. While "
+  "a group is open (open_group), everything created goes into it.";
+
 constexpr auto SupportedProtocolVersions = std::array{
   "2025-11-25",
   "2025-06-18",
@@ -241,6 +254,14 @@ std::vector<mdl::BrushNode*> allBrushNodes(mdl::Map& map)
 MapView3D* view3D(MapWindow& window)
 {
   return window.findChild<MapView3D*>();
+}
+
+/** The player's size, from the game's player start if it defines one. */
+QJsonValue playerSize(mdl::Map& map)
+{
+  const auto* start = mdl::getPointEntityDefinition(
+    map.entityDefinitionManager().definition("info_player_start"));
+  return start ? QJsonValue{toJson(start->bounds.size())} : QJsonValue{};
 }
 
 QJsonObject cameraInfo(const gl::Camera& camera)
@@ -1022,7 +1043,7 @@ const std::vector<Tool>& tools()
     {
       "get_map_info",
       "Returns the open map's path, game, format, world bounds, worldspawn properties, "
-      "object counts, groups, current selection and undo state.",
+      "player size, object counts, groups, current selection and undo state.",
       R"({"type":"object","properties":{}})",
       [](MapWindow& window, const Args&) {
         auto& map = window.document().map();
@@ -1046,6 +1067,7 @@ const std::vector<Tool>& tools()
           {"worldBounds", toJson(map.worldBounds())},
           {"currentMaterial", qs(map.currentMaterialName())},
           {"worldspawn", properties(map.worldNode().entity())},
+          {"playerSize", playerSize(map)},
           {"entityCount", qsizetype(allEntityNodes(map).size())},
           {"brushCount", qsizetype(allBrushNodes(map).size())},
           {"camera",
@@ -2799,6 +2821,7 @@ QHttpServerResponse McpServer::handleRequest(const QHttpServerRequest& request)
         {"capabilities", QJsonObject{{"tools", QJsonObject{}}}},
         {"serverInfo",
          QJsonObject{{"name", "TrenchBroom"}, {"version", getBuildVersion()}}},
+        {"instructions", Instructions},
       });
   }
   if (method == "ping")

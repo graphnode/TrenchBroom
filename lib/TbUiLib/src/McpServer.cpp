@@ -285,6 +285,11 @@ QJsonObject jsonContent(const QJsonObject& object)
   };
 }
 
+QString firstText(const QJsonObject& result)
+{
+  return result["content"][0]["text"].toString();
+}
+
 std::vector<mdl::GroupNode*> allGroupNodes(mdl::Map& map)
 {
   auto result = std::vector<mdl::GroupNode*>{};
@@ -1008,6 +1013,8 @@ struct Tool
   std::function<QJsonObject(MapWindow&, const Args&)> call;
   Kind kind = Kind::Destructive;
 };
+
+const Tool* findTool(const QString& name);
 
 const std::vector<Tool>& tools()
 {
@@ -2472,6 +2479,69 @@ const std::vector<Tool>& tools()
         return textResult("ok");
       },
       Kind::Additive,
+    },
+    {
+      "batch",
+      "Runs several tool calls in order as one undo step. If any call fails, everything "
+      "the batch did is undone. Returns each call's text result, followed by the images "
+      "of calls that return one. undo, redo, save and batch cannot be used inside.",
+      R"({"type":"object","required":["calls"],"properties":{
+        "calls":{"type":"array","minItems":1,"items":{"type":"object","required":["name"],"properties":{
+          "name":{"type":"string"},
+          "arguments":{"type":"object"}}}}}})",
+      [](MapWindow& window, const Args& args) {
+        static const auto excluded = QStringList{"batch", "undo", "redo", "save"};
+        const auto calls = args["calls"].toArray();
+        if (calls.isEmpty())
+        {
+          return errorResult("'calls' must not be empty");
+        }
+
+        auto transaction = mdl::Transaction{window.document().map(), "Batch"};
+        auto results = QJsonArray{};
+        auto images = QJsonArray{};
+        for (qsizetype i = 0; i < calls.size(); ++i)
+        {
+          const auto name = calls[i]["name"].toString();
+          const auto* tool = findTool(name);
+          if (!tool || excluded.contains(name))
+          {
+            transaction.cancel();
+            return errorResult(
+              QString{"calls[%1]: '%2' cannot be used in a batch"}.arg(i).arg(name));
+          }
+          const auto result = tool->call(window, calls[i]["arguments"].toObject());
+          if (result["isError"].toBool())
+          {
+            transaction.cancel();
+            return errorResult(
+              QString{"calls[%1] (%2) failed and nothing was changed: %3"}
+                .arg(i)
+                .arg(name)
+                .arg(firstText(result)));
+          }
+          results.append(firstText(result));
+          for (const auto& content : result["content"].toArray())
+          {
+            if (content.toObject()["type"] == "image")
+            {
+              images.append(content);
+            }
+          }
+        }
+        if (!transaction.commit())
+        {
+          return errorResult(CommitError);
+        }
+        auto result = jsonResult({{"results", results}});
+        auto content = result["content"].toArray();
+        for (const auto& image : images)
+        {
+          content.append(image);
+        }
+        result["content"] = content;
+        return result;
+      },
     },
   };
   return tools;

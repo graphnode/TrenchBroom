@@ -124,7 +124,8 @@ constexpr auto Instructions =
   "Before building, read the brush entity classes in get_map_info: games often need "
   "one to mark open space or volumes, and then rooms and doorways must be filled with "
   "it (build_voids and carve_opening take it as 'fill').\n"
-  "Workflow: build rooms with build_voids by describing their air space, add stairs, "
+  "Workflow: build rooms with build_voids by describing their air space (outdoor areas "
+  "leave sides open), add stairs, "
   "arches and details with create_shape, cut doors with carve_opening, texture with "
   "set_face_materials, and check the result with render_view (exact labelled plans) "
   "and screenshot (which can look from anywhere without moving the user's view). "
@@ -691,20 +692,44 @@ std::optional<std::string> caulkMaterial(mdl::Map& map)
  * ceiling span the whole footprint, the y walls the full length between them and the x
  * walls fit in between.
  */
-std::array<vm::bbox3d, 6> shellBoxes(const vm::bbox3d& room, const double t)
+/** The sides of a room in the order shellBoxes builds them. */
+constexpr auto ShellSides = std::array{"bottom", "top", "-y", "+y", "-x", "+x"};
+
+/**
+ * The floor, ceiling and walls around 'room', butt-joined, leaving out the sides marked
+ * in 'open'. The other pieces then end at the room's edge on an open side instead of
+ * jutting out past it.
+ */
+std::vector<vm::bbox3d> shellBoxes(
+  const vm::bbox3d& room, const double t, const std::array<bool, 6>& open = {})
 {
   const auto& a = room.min;
   const auto& b = room.max;
-  const auto lo = a - vm::vec3d{t, t, t};
-  const auto hi = b + vm::vec3d{t, t, t};
-  return {
-    vm::bbox3d{{lo.x(), lo.y(), lo.z()}, {hi.x(), hi.y(), a.z()}},
-    vm::bbox3d{{lo.x(), lo.y(), b.z()}, {hi.x(), hi.y(), hi.z()}},
-    vm::bbox3d{{lo.x(), lo.y(), a.z()}, {hi.x(), a.y(), b.z()}},
-    vm::bbox3d{{lo.x(), b.y(), a.z()}, {hi.x(), hi.y(), b.z()}},
-    vm::bbox3d{{lo.x(), a.y(), a.z()}, {a.x(), b.y(), b.z()}},
-    vm::bbox3d{{b.x(), a.y(), a.z()}, {hi.x(), b.y(), b.z()}},
+  const auto lo = vm::vec3d{
+    open[4] ? a.x() : a.x() - t,
+    open[2] ? a.y() : a.y() - t,
+    open[0] ? a.z() : a.z() - t};
+  const auto hi = vm::vec3d{
+    open[5] ? b.x() : b.x() + t,
+    open[3] ? b.y() : b.y() + t,
+    open[1] ? b.z() : b.z() + t};
+  const auto boxes = std::array{
+    vm::bbox3d{{lo.x(), lo.y(), a.z() - t}, {hi.x(), hi.y(), a.z()}},
+    vm::bbox3d{{lo.x(), lo.y(), b.z()}, {hi.x(), hi.y(), b.z() + t}},
+    vm::bbox3d{{lo.x(), a.y() - t, a.z()}, {hi.x(), a.y(), b.z()}},
+    vm::bbox3d{{lo.x(), b.y(), a.z()}, {hi.x(), b.y() + t, b.z()}},
+    vm::bbox3d{{a.x() - t, a.y(), a.z()}, {a.x(), b.y(), b.z()}},
+    vm::bbox3d{{b.x(), a.y(), a.z()}, {b.x() + t, b.y(), b.z()}},
   };
+  auto result = std::vector<vm::bbox3d>{};
+  for (size_t i = 0; i < boxes.size(); ++i)
+  {
+    if (!open[i])
+    {
+      result.push_back(boxes[i]);
+    }
+  }
+  return result;
 }
 
 /**
@@ -2699,7 +2724,7 @@ const std::vector<Tool>& tools()
     },
     {
       "build_voids",
-      "Builds sealed rooms from their air space: give the inside of each room or "
+      "Builds rooms from their air space: give the inside of each room or "
       "corridor and this builds floor, ceiling and walls around it. Wall pieces butt "
       "together without overlapping. Voids in the same call that overlap or touch are "
       "connected (the wall between them is left out). Existing brushes are reused as "
@@ -2710,12 +2735,15 @@ const std::vector<Tool>& tools()
       "walls materials, outer faces 'outside'. 'fill' also fills each void with a brush "
       "entity, for games that mark open space or volumes with one. Only world brushes "
       "count as walls; brush entities such as doors, triggers and volumes are left "
-      "alone.",
+      "alone. For outdoor areas, 'open' leaves sides of a void unbuilt, such as the top "
+      "of a street under a skybox; games that need a sealed map want a sky material on "
+      "the ceiling instead.",
       R"({"type":"object","required":["voids"],"properties":{
         "voids":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","required":["min","max"],"properties":{
           "name":{"type":"string","description":"Group name, default room1, room2, ..."},
           "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
-          "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}},
+          "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+          "open":{"type":"array","items":{"type":"string","enum":["top","bottom","sides","+x","-x","+y","-y"]},"description":"Sides left without floor, ceiling or wall; sides means all four walls"}}}},
         "thickness":{"type":"number","description":"Wall thickness, default 16"},
         "carve":{"type":"boolean","description":"Cut the voids out of existing brushes they overlap and connect them to the rooms behind"},
         "fill":{"type":"object","required":["classname"],"properties":{
@@ -2737,6 +2765,7 @@ const std::vector<Tool>& tools()
 
         auto names = QStringList{};
         auto voids = std::vector<vm::bbox3d>{};
+        auto openSides = std::vector<std::array<bool, 6>>{};
         for (qsizetype i = 0; i < voidArray.size(); ++i)
         {
           const auto bounds = toBBox(voidArray[i]);
@@ -2751,6 +2780,29 @@ const std::vector<Tool>& tools()
             return errorResult(
               QString{"voids[%1] and its walls must lie inside the world bounds"}.arg(i));
           }
+          auto open = std::array<bool, 6>{};
+          for (const auto& side : voidArray[i]["open"].toArray())
+          {
+            const auto text = side.toString();
+            const auto found = std::ranges::find_if(
+              ShellSides, [&](const char* name) { return text == name; });
+            if (text == "sides")
+            {
+              open[2] = open[3] = open[4] = open[5] = true;
+            }
+            else if (found != ShellSides.end())
+            {
+              open[size_t(found - ShellSides.begin())] = true;
+            }
+            else
+            {
+              return errorResult(QString{
+                "voids[%1].open: '%2' is not top, bottom, sides, +x, -x, +y or -y"}
+                                   .arg(i)
+                                   .arg(text));
+            }
+          }
+          openSides.push_back(open);
           voids.push_back(*bounds);
           const auto name = voidArray[i]["name"].toString();
           names.append(name.isEmpty() ? QString{"room%1"}.arg(i + 1) : name);
@@ -2908,7 +2960,7 @@ const std::vector<Tool>& tools()
         auto shells = std::vector<std::deque<mdl::Brush>>(voids.size());
         for (size_t i = 0; i < voids.size(); ++i)
         {
-          for (const auto& box : shellBoxes(voids[i], thickness))
+          for (const auto& box : shellBoxes(voids[i], thickness, openSides[i]))
           {
             if (auto piece = unwrap(builder.createCuboid(box, materials.outside), errors))
             {

@@ -1,0 +1,41 @@
+"""Builds outdoor areas with open sides in the Generic game; run with maps/generic_empty.map."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mcp_client import *  # noqa: E402,F403
+
+rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "s", "version": "0"}})
+while not rpc("tools/call", {"name": "undo", "arguments": {}}).get("isError"):
+    pass
+assert data(call("get_map_info"))["brushCount"] == 0
+
+call("build_voids", voids=[{"min": [0, 0, 0], "max": [64, 64, 64], "open": ["up"]}], expect_error=True)
+
+# a street open to the sky and at both ends: only its floor and two side walls
+call("build_voids", voids=[{"name": "street", "min": [0, 0, 0], "max": [1024, 256, 256], "open": ["top", "-x", "+x"]}])
+street = sorted(boxes(), key=lambda b: (b["min"][2], b["min"][1]))
+assert len(street) == 3, street
+floor, south, north = street
+assert floor == {"min": [0, -16, -16], "max": [1024, 272, 0]}, floor
+assert south == {"min": [0, -16, 0], "max": [1024, 0, 256]}, south
+assert north == {"min": [0, 256, 0], "max": [1024, 272, 256]}, north
+
+# a house built with the street in one call opens onto it, and keeps its own roof
+call("undo")
+call("build_voids", voids=[
+    {"name": "street", "min": [0, 0, 0], "max": [1024, 256, 256], "open": ["top", "-x", "+x"]},
+    {"name": "house", "min": [128, 256, 0], "max": [384, 512, 192]},
+])
+assert_no_overlaps()
+bs = boxes()
+assert not any(overlap(b, {"min": [130, 250, 2], "max": [382, 262, 190]}) for b in bs), "house is sealed off from the street"
+assert any(overlap(b, {"min": [130, 258, 194], "max": [382, 510, 206]}) for b in bs), "house has no roof"
+assert not any(b["max"][2] > 256 and b["min"][1] < 256 for b in bs), "something above the street"
+
+# sides leaves only floor and ceiling, such as a canopy on posts
+call("undo")
+call("build_voids", voids=[{"name": "canopy", "min": [0, 0, 0], "max": [256, 256, 128], "open": ["sides"]}])
+assert sorted(b["min"][2] for b in boxes()) == [-16, 128], boxes()
+
+print("OPEN OK")

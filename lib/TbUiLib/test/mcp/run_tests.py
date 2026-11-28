@@ -18,6 +18,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTS = {
     "generic_smoke.py": "generic_empty.map",
+    "generic_open.py": "generic_empty.map",
     "starch_build.py": "starch_empty.map",
     "starch_problems.py": "starch_empty.map",
     "starch_stretch.py": "starch_edit_base.map",

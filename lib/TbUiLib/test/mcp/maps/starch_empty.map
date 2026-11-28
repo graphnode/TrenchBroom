@@ -1,0 +1,13 @@
+// Game: Starch
+// Format: Valve
+// entity 0
+{
+"mapversion" "220"
+"classname" "worldspawn"
+}
+// entity 1
+{
+"classname" "info_player_start"
+"origin" "128 128 0"
+"angle" "0"
+}

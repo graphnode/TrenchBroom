@@ -1151,9 +1151,8 @@ QJsonObject entityDefinitionDetails(const mdl::EntityDefinition& definition)
       auto options = QJsonArray{};
       for (const auto& option : choice->options)
       {
-        options.append(
-          QJsonObject{
-            {"value", qs(option.value)}, {"description", qs(option.description)}});
+        options.append(QJsonObject{
+          {"value", qs(option.value)}, {"description", qs(option.description)}});
       }
       entry["options"] = options;
     }
@@ -1554,11 +1553,10 @@ const std::vector<Tool>& tools()
         auto groups = QJsonArray{};
         for (const auto* group : allGroupNodes(map))
         {
-          groups.append(
-            QJsonObject{
-              {"name", qs(group->group().name())},
-              {"bounds", toJson(group->logicalBounds())},
-            });
+          groups.append(QJsonObject{
+            {"name", qs(group->group().name())},
+            {"bounds", toJson(group->logicalBounds())},
+          });
         }
         auto brushEntities = QJsonArray{};
         auto worldspawnDescription = QJsonValue{};
@@ -1572,11 +1570,10 @@ const std::vector<Tool>& tools()
             mdl::getType(definition) == mdl::EntityDefinitionType::Brush
             && definition.name != mdl::EntityPropertyValues::WorldspawnClassname)
           {
-            brushEntities.append(
-              QJsonObject{
-                {"classname", qs(definition.name)},
-                {"description", qs(definition.description).section('\n', 0, 0).left(200)},
-              });
+            brushEntities.append(QJsonObject{
+              {"classname", qs(definition.name)},
+              {"description", qs(definition.description).section('\n', 0, 0).left(200)},
+            });
           }
         }
         return jsonResult({
@@ -1637,15 +1634,14 @@ const std::vector<Tool>& tools()
           }
           if (total++ < limit)
           {
-            entities.append(
-              QJsonObject{
-                {"id", nodeId(*node)},
-                {"classname", qs(node->entity().classname())},
-                {"properties", properties(node->entity())},
-                {"bounds", toJson(occupiedBounds(*node))},
-                {"brushes", qsizetype(node->childCount())},
-                {"selected", node->selected()},
-              });
+            entities.append(QJsonObject{
+              {"id", nodeId(*node)},
+              {"classname", qs(node->entity().classname())},
+              {"properties", properties(node->entity())},
+              {"bounds", toJson(occupiedBounds(*node))},
+              {"brushes", qsizetype(node->childCount())},
+              {"selected", node->selected()},
+            });
           }
         }
         return jsonResult({{"total", total}, {"entities", entities}});
@@ -1721,12 +1717,11 @@ const std::vector<Tool>& tools()
                 {
                   vertices.append(toJson(vertex));
                 }
-                faces.append(
-                  QJsonObject{
-                    {"normal", toJson(face.normal())},
-                    {"material", qs(face.materialName())},
-                    {"vertices", vertices},
-                  });
+                faces.append(QJsonObject{
+                  {"normal", toJson(face.normal())},
+                  {"material", qs(face.materialName())},
+                  {"vertices", vertices},
+                });
               }
               brush["faces"] = faces;
             }
@@ -1857,12 +1852,11 @@ const std::vector<Tool>& tools()
           const auto nodes = nodesWithIds(map, ids);
           if (ids.empty() || nodes.size() != ids.size())
           {
-            return errorResult(
-              QString{
-                "Only %1 of the %2 ids are in the map; list them again, since cutting "
-                "a brush gives its pieces new ids"}
-                .arg(nodes.size())
-                .arg(ids.size()));
+            return errorResult(QString{
+              "Only %1 of the %2 ids are in the map; list them again, since cutting "
+              "a brush gives its pieces new ids"}
+                                 .arg(nodes.size())
+                                 .arg(ids.size()));
           }
           for (const auto* node : nodes)
           {
@@ -2568,11 +2562,10 @@ const std::vector<Tool>& tools()
           {
             if (!issue->hidden() && total++ < limit)
             {
-              issues.append(
-                QJsonObject{
-                  {"node", describe(map, *node)},
-                  {"issue", qs(issue->description())},
-                });
+              issues.append(QJsonObject{
+                {"node", describe(map, *node)},
+                {"issue", qs(issue->description())},
+              });
             }
           }
         }
@@ -2691,12 +2684,11 @@ const std::vector<Tool>& tools()
           }
           if (total++ < limit)
           {
-            definitions.append(
-              QJsonObject{
-                {"classname", name},
-                {"type", definitionType},
-                {"description", qs(definition.description).section('\n', 0, 0).left(120)},
-              });
+            definitions.append(QJsonObject{
+              {"classname", name},
+              {"type", definitionType},
+              {"description", qs(definition.description).section('\n', 0, 0).left(120)},
+            });
           }
         }
         return jsonResult({{"total", total}, {"definitions", definitions}});
@@ -2972,12 +2964,11 @@ const std::vector<Tool>& tools()
             }
             mdl::deselectAll(map);
           }
-          report.append(
-            QJsonObject{
-              {"name", names[qsizetype(i)]},
-              {"void", toJson(voids[i])},
-              {"brushes", count},
-            });
+          report.append(QJsonObject{
+            {"name", names[qsizetype(i)]},
+            {"void", toJson(voids[i])},
+            {"brushes", count},
+          });
         }
         mdl::selectNodes(map, groups);
         if (!transaction.commit())
@@ -3705,17 +3696,16 @@ QJsonArray toolList()
   auto result = QJsonArray{};
   for (const auto& tool : tools())
   {
-    result.append(
-      QJsonObject{
-        {"name", tool.name},
-        {"description", tool.description},
-        {"inputSchema", withDefs(QJsonDocument::fromJson(tool.inputSchema).object())},
-        {"annotations",
-         QJsonObject{
-           {"readOnlyHint", tool.kind == Kind::ReadOnly},
-           {"destructiveHint", tool.kind == Kind::Destructive},
-         }},
-      });
+    result.append(QJsonObject{
+      {"name", tool.name},
+      {"description", tool.description},
+      {"inputSchema", withDefs(QJsonDocument::fromJson(tool.inputSchema).object())},
+      {"annotations",
+       QJsonObject{
+         {"readOnlyHint", tool.kind == Kind::ReadOnly},
+         {"destructiveHint", tool.kind == Kind::Destructive},
+       }},
+    });
   }
   return result;
 }

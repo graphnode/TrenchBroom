@@ -870,30 +870,29 @@ bool csgHollow(Map& map, const double thickness)
     const auto& originalBrush = brushNode->brush();
 
     auto shrunkenBrush = originalBrush;
-    shrunkenBrush.expand(map.worldBounds(), -thickness, true)
-      | kdl::and_then([&]() {
-          didHollowAnything = true;
+    shrunkenBrush.expand(map.worldBounds(), -thickness, true) | kdl::and_then([&]() {
+      didHollowAnything = true;
 
-          return originalBrush.subtract(
-                   map.worldNode().mapFormat(),
-                   map.worldBounds(),
-                   map.currentMaterialName(),
-                   shrunkenBrush)
-                 | kdl::fold | kdl::transform([&](auto fragments) {
-                     auto fragmentNodes = fragments | kdl::views::as_rvalue
-                                          | std::views::transform([](auto&& b) {
-                                              return std::make_unique<BrushNode>(
-                                                std::forward<decltype(b)>(b));
-                                            })
-                                          | kdl::ranges::to<std::vector>();
+      return originalBrush.subtract(
+               map.worldNode().mapFormat(),
+               map.worldBounds(),
+               map.currentMaterialName(),
+               shrunkenBrush)
+             | kdl::fold | kdl::transform([&](auto fragments) {
+                 auto fragmentNodes =
+                   fragments | kdl::views::as_rvalue
+                   | std::views::transform([](auto&& b) {
+                       return std::make_unique<BrushNode>(std::forward<decltype(b)>(b));
+                     })
+                   | kdl::ranges::to<std::vector>();
 
-                     auto& toAddForParent = toAdd[brushNode->parent()];
-                     kdl::vec_append(toAddForParent, std::move(fragmentNodes));
-                     toRemove.push_back(brushNode);
-                   });
-        })
-      | kdl::transform_error(
-        [&](const auto& e) { map.logger().error() << "Could not hollow brush: " << e; });
+                 auto& toAddForParent = toAdd[brushNode->parent()];
+                 kdl::vec_append(toAddForParent, std::move(fragmentNodes));
+                 toRemove.push_back(brushNode);
+               });
+    }) | kdl::transform_error([&](const auto& e) {
+      map.logger().error() << "Could not hollow brush: " << e;
+    });
   }
 
   if (!didHollowAnything)

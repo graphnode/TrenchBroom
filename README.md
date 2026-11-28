@@ -1,8 +1,10 @@
-# TrenchBroom
+# TrenchBroom MCP
 
 [![TrenchBroom Icon](app/TrenchBroom/resources/graphics/images/AppIcon.png)](https://www.youtube.com/watch?v=shcAvnYp9ow)
 
-TrenchBroom is a modern cross-platform level editor for Quake-engine based games.
+TrenchBroom MCP is a fork of [TrenchBroom](https://github.com/TrenchBroom/TrenchBroom), the modern cross-platform level editor for Quake-engine based games. It adds a [Model Context Protocol](https://modelcontextprotocol.io) server inside the editor, so AI agents such as Claude Code, Codex or Gemini CLI can inspect and edit the open map. Everything else is upstream TrenchBroom.
+
+Report problems with this fork in [its issues](https://github.com/graphnode/TrenchBroom/issues), not upstream's. For TrenchBroom itself:
 
 - Trailer:   https://www.youtube.com/watch?v=shcAvnYp9ow
 - Website:   https://github.com/TrenchBroom/TrenchBroom
@@ -12,9 +14,7 @@ TrenchBroom is a modern cross-platform level editor for Quake-engine based games
 - Video Tutorial Series:  https://www.youtube.com/playlist?list=PLgDKRPte5Y0AZ_K_PZbWbgBAEt5xf74aE
 - Manual:    https://trenchbroom.github.io/manual/latest
 
-## About this fork: built-in MCP server
-
-This fork adds a [Model Context Protocol](https://modelcontextprotocol.io) server inside TrenchBroom, so AI agents such as Claude Code, Codex or Gemini CLI can inspect and edit the open map. Everything else is upstream TrenchBroom.
+## The MCP server
 
 ### Enabling it
 
@@ -93,7 +93,7 @@ This fork also needs the Qt **HttpServer** module, in addition to what [BUILD.md
 
 ## Releases
 
-Binary builds are available from [releases](https://github.com/kduske/TrenchBroom/releases).
+Builds of TrenchBroom MCP for Windows, macOS and Linux are on [this fork's releases](https://github.com/graphnode/TrenchBroom/releases). They aren't code-signed, so Windows and macOS warn the first time you start them. TrenchBroom MCP doesn't update itself: upstream's releases don't include the MCP server. It shares its preferences and game configurations with an installed TrenchBroom.
 
 ## Compiling
 
@@ -119,4 +119,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for more information.
 
 ## Changes
 
-See [releases](https://github.com/TrenchBroom/TrenchBroom/releases) for latest changes.
+See [this fork's releases](https://github.com/graphnode/TrenchBroom/releases) for its changes, and [TrenchBroom's releases](https://github.com/TrenchBroom/TrenchBroom/releases) for upstream's.

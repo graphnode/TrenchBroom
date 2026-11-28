@@ -45,7 +45,7 @@ AppInfoPanel::AppInfoPanel(AppController& appController, QWidget* parent)
   auto* appIcon = new QLabel{};
   appIcon->setPixmap(appIconImage);
 
-  auto* appName = new QLabel{tr("TrenchBroom")};
+  auto* appName = new QLabel{tr("TrenchBroom MCP")};
   setHeaderStyle(appName);
 
   auto* appLine = new BorderLine{};

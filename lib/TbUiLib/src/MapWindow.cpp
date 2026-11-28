@@ -307,7 +307,7 @@ void MapWindow::updateTitle()
 {
   const auto& map = m_document->map();
   setWindowModified(map.modified());
-  setWindowTitle(tr("%1[*] - TrenchBroom").arg(pathAsQString(map.filename())));
+  setWindowTitle(tr("%1[*] - TrenchBroom MCP").arg(pathAsQString(map.filename())));
   setWindowFilePath(pathAsQPath(map.path()));
 }
 
@@ -419,7 +419,7 @@ void MapWindow::updateRecentDocumentsMenu()
 void MapWindow::createGui()
 {
   setWindowIconTB(this);
-  setWindowTitle("TrenchBroom");
+  setWindowTitle("TrenchBroom MCP");
 
   m_hSplitter = new Splitter{Qt::Horizontal, DrawKnob::No};
   m_hSplitter->setChildrenCollapsible(false);

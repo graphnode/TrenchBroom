@@ -39,7 +39,10 @@ AboutDialog::AboutDialog(AppController& appController)
 void AboutDialog::createGui()
 {
   const auto creditsString = tr(R"(
-github.com/TrenchBroom/TrenchBroom<br />
+A fork of TrenchBroom with an MCP server for AI agents<br />
+github.com/graphnode/TrenchBroom<br />
+<br />
+TrenchBroom: github.com/TrenchBroom/TrenchBroom<br />
 <br />
 <b>Developers</b><br />
 <br />

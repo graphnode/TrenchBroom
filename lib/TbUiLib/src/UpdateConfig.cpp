@@ -47,18 +47,9 @@ namespace
 
 bool shouldEnableUpdating()
 {
-  if (SystemPaths::isPortable())
-  {
-    return false;
-  }
-
-#if defined(Q_OS_WIN)
-  return SystemPaths::appFile().filename() == "TrenchBroom.exe";
-#elif defined(Q_OS_MACOS)
-  return SystemPaths::appFile().filename() == "TrenchBroom";
-#else
-  return SystemPaths::appImageFile() != std::nullopt;
-#endif
+  // TrenchBroom MCP has no update source of its own, and upstream's releases would
+  // replace it with a TrenchBroom without the MCP server.
+  return false;
 }
 
 auto getScriptPath()

@@ -90,7 +90,7 @@ void CrashDialog::createGui(
 
   connect(reportButton, &QAbstractButton::clicked, this, []() {
     QDesktopServices::openUrl(
-      QUrl{"https://github.com/TrenchBroom/TrenchBroom/issues/new"});
+      QUrl{"https://github.com/graphnode/TrenchBroom/issues/new"});
   });
   connect(buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
 

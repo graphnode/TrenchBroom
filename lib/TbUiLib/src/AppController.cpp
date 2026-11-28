@@ -316,7 +316,7 @@ ActionManager& AppController::actionManager()
 
 void AppController::askForAutoUpdates()
 {
-  if (pref(Preferences::AskForAutoUpdates))
+  if (pref(Preferences::AskForAutoUpdates) && makeUpdateConfig())
   {
     auto& prefs = PreferenceManager::instance();
 

@@ -94,9 +94,11 @@ protected: // QOpenGLWidget overrides
   void paintGL() override;
   void resizeGL(int w, int h) override;
 
+protected:
+  void processInput();
+
 private:
   void render();
-  void processInput();
   void clearBackground(gl::Gl& gl);
   void renderFocusIndicator(gl::Gl& gl);
 

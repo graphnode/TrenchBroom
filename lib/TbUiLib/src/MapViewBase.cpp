@@ -879,6 +879,14 @@ bool MapViewBase::event(QEvent* event)
   {
     cancelMouseDrag();
   }
+  else if (event->type() == QEvent::Hide)
+  {
+    // The views share one tool box, and a view only handles its input when it paints. A
+    // view hidden before it painted again (such as one cycled away while the editor was
+    // busy) would leave its drag open, and the next drag in another view would fail.
+    processInput();
+    cancelMouseDrag();
+  }
 
   return RenderView::event(event);
 }

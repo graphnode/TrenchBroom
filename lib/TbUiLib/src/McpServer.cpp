@@ -2085,14 +2085,16 @@ const std::vector<Tool>& tools()
             "Need 'axis' x, y or z, a number 'at', 'side' + or - and a non-zero 'by'");
         }
         const auto at = args["at"].toDouble();
-        const auto within =
-          args.contains("within") ? toBBox(args["within"]) : std::optional<vm::bbox3d>{};
-        if (args.contains("within") && !within)
+        auto within = std::optional<vm::bbox3d>{};
+        if (!readWithin(args, within))
         {
           return errorResult("'within' must be {min:[x,y,z], max:[x,y,z]}");
         }
+        // a plain copy, because GCC wrongly warns that *within may be uninitialized
+        const auto limited = within.has_value();
+        const auto limit = within.value_or(vm::bbox3d{});
         const auto inScope = [&](const vm::bbox3d& bounds) {
-          return !within || boxesOverlap(*within, bounds);
+          return !limited || boxesOverlap(limit, bounds);
         };
         const auto past = [&](const vm::vec3d& point) {
           return side == "+" ? point[size_t(axis)] > at : point[size_t(axis)] < at;

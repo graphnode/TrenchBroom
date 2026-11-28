@@ -70,6 +70,7 @@
 #include "mdl/Map_Selection.h"
 #include "mdl/NodeContents.h"
 #include "mdl/NodeQueries.h"
+#include "mdl/NonIntegerVerticesValidator.h"
 #include "mdl/PropertyDefinition.h"
 #include "mdl/Selection.h"
 #include "mdl/Transaction.h"
@@ -115,9 +116,10 @@ constexpr auto Instructions =
   "is differs between games: get_map_info reports the player's size from the game's "
   "player start, so scale steps, doorways, corridors and rooms to it. Keep "
   "coordinates on the grid.\n"
-  "Workflow: build rooms with build_voids by describing their air space (if the game "
-  "marks open space with a brush entity, see list_entity_definitions, pass it as "
-  "'fill'), add stairs, "
+  "Before building, read the brush entity classes in get_map_info: games often need "
+  "one to mark open space or volumes, and then rooms and doorways must be filled with "
+  "it (build_voids and carve_opening take it as 'fill').\n"
+  "Workflow: build rooms with build_voids by describing their air space, add stairs, "
   "arches and details with create_shape, cut doors with carve_opening, texture with "
   "set_face_materials, and check the result with render_view (exact labelled plans) "
   "and screenshot (which can look from anywhere without moving the user's view). "
@@ -383,20 +385,6 @@ bool boxesOverlap(const vm::bbox3d& a, const vm::bbox3d& b)
 bool hasVolume(const vm::bbox3d& box)
 {
   return boxesOverlap(box, box);
-}
-
-/** Whether 'point' is strictly inside 'box'. */
-bool insideBox(const vm::vec3d& point, const vm::bbox3d& box)
-{
-  constexpr auto epsilon = 0.01;
-  for (size_t i = 0; i < 3; ++i)
-  {
-    if (point[i] <= box.min[i] + epsilon || point[i] >= box.max[i] - epsilon)
-    {
-      return false;
-    }
-  }
-  return true;
 }
 
 mdl::BrushBuilder brushBuilder(const mdl::Map& map)
@@ -761,14 +749,23 @@ struct RoomMaterials
   std::string floor, ceiling, walls, outside;
 };
 
-/** The material a face gets: an inner material if it faces into one of the voids. */
+/**
+ * The material a face gets: an inner material if any of it faces into one of the voids,
+ * such as the wall of an earlier room that a new room reuses for part of its length.
+ */
 const std::string& roomMaterialFor(
   const mdl::BrushFace& face,
   const std::vector<vm::bbox3d>& voids,
   const RoomMaterials& materials)
 {
-  const auto probe = face.center() + face.normal() * 0.5;
-  if (!std::ranges::any_of(voids, [&](const auto& v) { return insideBox(probe, v); }))
+  // the face's bounds, moved off the face and given some thickness along its normal
+  const auto vertices = face.vertexPositions();
+  const auto bounds = vm::bbox3d::merge_all(vertices.begin(), vertices.end());
+  const auto offset = face.normal() * 0.5;
+  const auto thickness = vm::abs(face.normal()) * 0.25;
+  const auto front =
+    vm::bbox3d{bounds.min + offset - thickness, bounds.max + offset + thickness};
+  if (!std::ranges::any_of(voids, [&](const auto& v) { return boxesOverlap(front, v); }))
   {
     return materials.outside;
   }
@@ -1329,12 +1326,20 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
   if (const auto size = playerSize(map); size.isArray())
   {
     const auto height = size[2].toDouble();
+    // Faces narrower than this, such as the facets of a pipe, are too small to stand
+    // on; a quarter of the player's width still leaves the treads of steep stairs.
+    const auto narrowest = std::min(size[0].toDouble(), size[1].toDouble()) / 4;
     for (const auto* brush : brushes)
     {
       for (const auto& face : brush->brush().faces())
       {
         const auto start = face.center() + vm::vec3d{0, 0, 0.01};
-        if (face.normal().z() < 0.7 || insideBrush(map, start))
+        const auto vertices = face.vertexPositions();
+        const auto extent =
+          vm::bbox3d::merge_all(vertices.begin(), vertices.end()).size();
+        if (
+          face.normal().z() < 0.7 || std::min(extent.x(), extent.y()) < narrowest
+          || insideBrush(map, start))
         {
           continue;
         }
@@ -1353,21 +1358,27 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
     }
   }
 
-  // Empty values usually come from a class's defaults and are meant to stay empty;
-  // reporting them would only invite agents to make values up. list_issues still
-  // lists them. Nodes cache their issues for the validators first asked, so all of
-  // them are asked and the issues filtered here.
+  // Some issues aren't worth fixing and would only invite agents to make things up or
+  // give up on a design: empty values usually come from a class's defaults and are
+  // meant to stay empty, and round shapes can't have integer vertices. list_issues
+  // still lists them. Nodes cache their issues for the validators first asked, so all
+  // of them are asked and the issues filtered here.
   const auto validators = map.worldNode().registeredValidators();
-  const auto emptyValue = std::ranges::find_if(validators, [](const auto* validator) {
-    return dynamic_cast<const mdl::EmptyPropertyValueValidator*>(validator);
-  });
+  auto ignored = std::set<mdl::IssueType>{};
+  for (const auto* validator : validators)
+  {
+    if (
+      dynamic_cast<const mdl::EmptyPropertyValueValidator*>(validator)
+      || dynamic_cast<const mdl::NonIntegerVerticesValidator*>(validator))
+    {
+      ignored.insert(validator->type());
+    }
+  }
   for (auto* node : changed)
   {
     for (const auto* issue : node->issues(validators))
     {
-      if (
-        !issue->hidden()
-        && (emptyValue == validators.end() || issue->type() != (*emptyValue)->type()))
+      if (!issue->hidden() && !ignored.contains(issue->type()))
       {
         report(issue, issue, describe(map, *node) + ": " + qs(issue->description()));
       }
@@ -1402,7 +1413,8 @@ const std::vector<Tool>& tools()
     {
       "get_map_info",
       "Returns the open map's path, game, format, world bounds, worldspawn properties, "
-      "player size, object counts, groups, current selection and undo state.",
+      "player size, the game's brush entity classes, object counts, groups, current "
+      "selection and undo state.",
       R"({"type":"object","properties":{}})",
       [](MapWindow& window, const Args&) {
         auto& map = window.document().map();
@@ -1417,6 +1429,20 @@ const std::vector<Tool>& tools()
               {"bounds", toJson(group->logicalBounds())},
             });
         }
+        auto brushEntities = QJsonArray{};
+        for (const auto& definition : map.entityDefinitionManager().definitions())
+        {
+          if (
+            mdl::getType(definition) == mdl::EntityDefinitionType::Brush
+            && definition.name != mdl::EntityPropertyValues::WorldspawnClassname)
+          {
+            brushEntities.append(
+              QJsonObject{
+                {"classname", qs(definition.name)},
+                {"description", qs(definition.description).section('\n', 0, 0).left(200)},
+              });
+          }
+        }
         return jsonResult({
           {"path",
            map.persistent() ? QJsonValue{pathAsQString(map.path())} : QJsonValue{}},
@@ -1427,6 +1453,7 @@ const std::vector<Tool>& tools()
           {"currentMaterial", qs(map.currentMaterialName())},
           {"worldspawn", properties(map.worldNode().entity())},
           {"playerSize", playerSize(map)},
+          {"brushEntities", brushEntities},
           {"entityCount", qsizetype(allEntityNodes(map).size())},
           {"brushCount", qsizetype(allBrushNodes(map).size())},
           {"camera",
@@ -2426,7 +2453,8 @@ const std::vector<Tool>& tools()
           auto described = QStringList{};
           for (const auto* node : hits | std::views::take(5))
           {
-            described.append(describe(map, *node));
+            described.append(
+              describe(map, *node) + " at " + boundsText(node->logicalBounds()));
           }
           return errorResult(
             QString{"The voids overlap %1 existing brushes (%2). Move them, or pass "
@@ -2765,11 +2793,18 @@ const std::vector<Tool>& tools()
               return errorResult("That makes more than 256 steps; raise 'step_height'");
             }
             const auto steps = std::max(1, int(stepCount));
+            // Inner step edges are rounded to whole units so that a run or rise that
+            // doesn't divide evenly still gives steps with integer vertices.
+            const auto edge = [&](const int i, const double start, const double length) {
+              const auto value = start + length * i / steps;
+              return i == 0 || i == steps ? value : std::round(value);
+            };
             for (auto i = 0; i < steps; ++i)
             {
-              const auto a = point(double(i) / steps, -1, from->z());
-              const auto b =
-                point(double(i + 1) / steps, 1, from->z() + delta.z() * (i + 1) / steps);
+              auto a = point(0, -1, from->z());
+              auto b = point(0, 1, edge(i + 1, from->z(), delta.z()));
+              a[along] = edge(i, (*from)[along], delta[along]);
+              b[along] = edge(i + 1, (*from)[along], delta[along]);
               addOne(
                 builder.createCuboid(vm::bbox3d{vm::min(a, b), vm::max(a, b)}, material));
             }

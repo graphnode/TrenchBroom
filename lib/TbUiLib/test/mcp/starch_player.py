@@ -61,6 +61,9 @@ call("set_player", stepHeight=35, jumpHeight=64)
 r = data(call("reach", mode="walk", points=[platform, [900, 256, 0]]))
 assert reachable(r) == {"hall", "tunnel", "far"}, r["rooms"]
 assert [x["reachable"] for x in r["points"]] == [False, True], r["points"]
+assert all(x["playerFits"] for x in r["points"]), r["points"]
+wall = data(call("reach", mode="walk", points=[[1020, 256, 0]]))["points"][0]
+assert not wall["reachable"] and not wall["playerFits"], wall
 
 shares = {x["name"]: x.get("reachedShare") for x in r["rooms"]}
 assert shares["far"] > 0.9 and shares["sealed"] is None, shares
@@ -68,8 +71,9 @@ assert shares["far"] > 0.9 and shares["sealed"] is None, shares
 # a wall across a room cuts off part of it, which its share shows
 call("create_box_brush", min=[880, 0, 0], max=[912, 512, 192])
 for mode in ("fly", "walk"):
-    share = {x["name"]: x.get("reachedShare") for x in data(call("reach", mode=mode))["rooms"]}["far"]
-    assert 0.2 < share < 0.6, (mode, share)
+    far = {x["name"]: x for x in data(call("reach", mode=mode))["rooms"]}["far"]
+    assert 0.2 < far["reachedShare"] < 0.6, (mode, far)
+    assert far["unreached"] and all(x[0] > 880 for x in far["unreached"]), far
 call("undo")
 
 # a start in a wall says to move it

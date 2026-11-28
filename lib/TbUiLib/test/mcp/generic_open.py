@@ -12,7 +12,8 @@ assert data(call("get_map_info"))["brushCount"] == 0
 
 call("build_voids", voids=[{"min": [0, 0, 0], "max": [64, 64, 64], "open": ["up"]}], expect_error=True)
 # a room's field given to the whole call is an error, not ignored, here and in a batch
-call("build_voids", voids=[{"min": [0, 0, 0], "max": [64, 64, 64]}], open=["top"], expect_error=True)
+r = call("build_voids", voids=[{"min": [0, 0, 0], "max": [64, 64, 64]}], open=["top"], expect_error=True)
+assert "'open' goes in voids[]" in r["content"][0]["text"], r
 call("build_voids", voids=[{"min": [0, 0, 0], "max": [64, 64, 64], "opn": ["top"]}], expect_error=True)
 call("batch", calls=[{"name": "build_voids", "arguments": {
     "voids": [{"min": [0, 0, 0], "max": [64, 64, 64]}], "open": ["top"]}}], expect_error=True)

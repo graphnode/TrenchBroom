@@ -103,6 +103,12 @@ call("create_shape", type="stairs", **{"from": [0, 0, 0], "to": [64, 0, 256]}, w
 call("create_shape", type="cylinder", min=[400, 40, 0], max=[448, 88, 192], sides=12)
 call("create_shape", type="arch", min=[96, 176, 0], max=[176, 192, 96], axis="y", spandrels=True)
 call("create_shape", type="pipe", min=[200, 100, 0], max=[264, 164, 64], thickness=8)
+# without 'sides', round shapes keep their vertices on whole units where the box allows
+offgrid = lambda: json.dumps(data(call("list_issues"))).count("non-integer")
+before = offgrid()
+call("create_shape", type="arch", axis="x", min=[640, 16, -160], max=[1536, 240, -48], spandrels=True)
+call("create_shape", type="cylinder", min=[640, 400, 0], max=[704, 464, 128])
+assert offgrid() == before, "round shapes have off-grid vertices"
 call("create_brush_from_points", points=[[0, 0, 0], [32, 0, 0], [0, 32, 0], [0, 0, 32]], material="wedge")
 call("create_box_brush", min=[0, 0, 0], max=[1, 1, 0], expect_error=True)
 call("create_box_brush", min=[100, 100, 0], max=[132, 132, 32], material={"bad": "x"}, expect_error=True)

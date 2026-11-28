@@ -2597,7 +2597,8 @@ const std::vector<Tool>& tools()
       "was taken from. Give 'position' and/or 'target' (a point to look at) to take it "
       "from there without moving the user's view. It warns when the camera is inside a "
       "brush or a brush hides the target; 'ahead' is how far the camera looks before it "
-      "meets a brush. render_view gives exact top and side plans.",
+      "meets a brush, left out when it meets none. render_view gives exact top and side "
+      "plans.",
       R"({"type":"object","properties":{
         "position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "target":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})",
@@ -2823,9 +2824,11 @@ const std::vector<Tool>& tools()
       "its crouched height if set_player gave one. It tries places 'cell' units apart, "
       "default 16, so a gap barely wider than the player may be missed. A room's "
       "reachedShare is the share of the places where the player fits in it that were "
-      "reached. Walking, the tops of crates, ledges and platforms too high to climb "
-      "count as unreached too, so below 1 only means something to check against the "
-      "design: whether a part of the room meant to be entered is cut off.",
+      "reached, with a few 'unreached' places. Walking, the tops of crates, ledges and "
+      "platforms too high to climb count as unreached too, so below 1 only means "
+      "something to check against the design: whether a part of the room meant to be "
+      "entered is cut off. A point's playerFits is false where the player can't stand "
+      "at all, such as against a wall.",
       R"({"type":"object","required":["mode"],"properties":{
         "mode":{"type":"string","enum":["fly","walk"]},
         "from":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Where the player starts; default the player start"},
@@ -3094,7 +3097,7 @@ const std::vector<Tool>& tools()
           const auto last = [&](const size_t axis) {
             return qint64(std::floor((bounds.max[axis] - origin[axis]) / cell));
           };
-          auto places = std::set<std::tuple<qint64, qint64, qint64>>{};
+          auto places = std::map<std::tuple<qint64, qint64, qint64>, vm::vec3d>{};
           for (auto i = first(0); i <= last(0); ++i)
           {
             for (auto j = first(1); j <= last(1); ++j)
@@ -3113,13 +3116,25 @@ const std::vector<Tool>& tools()
                 }
                 if (bounds.contains(place + vm::vec3d{0, 0, 1}) && fits(place))
                 {
-                  places.emplace(i, j, qint64(std::round(place.z() * 8)));
+                  places.emplace(
+                    std::tuple{i, j, qint64(std::round(place.z() * 8))}, place);
                 }
               }
             }
           }
-          return places.size();
+          return places;
         };
+        const auto placeKey = [&](const vm::vec3d& place) {
+          return std::tuple{
+            qint64(std::round((place.x() - origin.x()) / cell)),
+            qint64(std::round((place.y() - origin.y()) / cell)),
+            qint64(std::round(place.z() * 8))};
+        };
+        auto reachedKeys = std::set<std::tuple<qint64, qint64, qint64>>{};
+        for (const auto& place : reached)
+        {
+          reachedKeys.insert(placeKey(place));
+        }
         auto rooms = QJsonArray{};
         auto unreachable = QJsonArray{};
         for (const auto* group : allGroupNodes(map))
@@ -3130,10 +3145,40 @@ const std::vector<Tool>& tools()
           });
           const auto name = qs(group->group().name());
           auto room = QJsonObject{{"name", name}, {"reachable", inRoom > 0}};
-          if (const auto open = openPlaces(bounds); inRoom > 0 && open > 0)
+          // Rooms are measured without a strip along their sides as wide as half the
+          // player, where it never fits, so that the tops of the room's walls don't
+          // count. ponytail: walls thicker than that still count their tops
+          const auto edge = vm::vec3d{player.size->x() / 2, player.size->y() / 2, 0};
+          const auto inner = vm::bbox3d{bounds.min + edge, bounds.max - edge};
+          if (const auto open = openPlaces(inner); inRoom > 0 && !open.empty()
+                                                   && inner.min.x() < inner.max.x()
+                                                   && inner.min.y() < inner.max.y())
           {
+            auto missed = std::vector<vm::vec3d>{};
+            for (const auto& [key, place] : open)
+            {
+              if (!reachedKeys.contains(key))
+              {
+                missed.push_back(place);
+              }
+            }
+            const auto total = double(open.size());
             room["reachedShare"] =
-              std::round(std::min(1.0, double(inRoom) / double(open)) * 100) / 100;
+              std::round(std::min(1.0, (total - double(missed.size())) / total) * 100)
+              / 100;
+            if (!missed.empty())
+            {
+              // a few places spread through the missed ones, for probing or a screenshot
+              auto samples = QJsonArray{};
+              for (const auto n : {size_t{0}, missed.size() / 2, missed.size() - 1})
+              {
+                if (!samples.contains(toJson(missed[n])))
+                {
+                  samples.append(toJson(missed[n]));
+                }
+              }
+              room["unreached"] = samples;
+            }
           }
           rooms.append(room);
           if (inRoom == 0)
@@ -3149,8 +3194,16 @@ const std::vector<Tool>& tools()
           {
             return errorResult("Each point must be [x,y,z]");
           }
-          points.append(
-            QJsonObject{{"point", toJson(*point)}, {"reachable", near(*point)}});
+          auto standing = *point;
+          if (const auto floor = floorUnder(*point + vm::vec3d{0, 0, 0.01});
+              floor && point->z() - *floor <= height)
+          {
+            standing[2] = *floor;
+          }
+          points.append(QJsonObject{
+            {"point", toJson(*point)},
+            {"reachable", near(*point)},
+            {"playerFits", fits(standing)}});
         }
         auto result = QJsonObject{
           {"mode", mode},
@@ -3918,7 +3971,12 @@ const std::vector<Tool>& tools()
       "the top edge); they must differ in height and along exactly one of x or y. Other "
       "shapes fill the box 'min'/'max' around 'axis': cylinder, cone, sphere, pipe "
       "(hollow cylinder) and arch (half pipe rising in the box, 'axis' is the passage "
-      "direction; 'spandrels' fills the corners above it to make a doorway block).",
+      "direction; 'spandrels' fills the corners above it to make a doorway block). "
+      "Without 'sides', round shapes keep every vertex on whole units when the box's "
+      "sizes across the axis are multiples of 8 (12 sides), 32 (24) or 128 (48); "
+      "otherwise they get 16 sides with off-grid vertices. Cutting through round "
+      "brushes, such as carving "
+      "an opening, also leaves off-grid vertices.",
       R"({"type":"object","required":["type"],"properties":{
         "type":{"type":"string","enum":["stairs","ramp","cylinder","cone","sphere","pipe","arch"]},
         "from":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
@@ -3928,7 +3986,7 @@ const std::vector<Tool>& tools()
         "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "axis":{"type":"string","enum":["x","y","z"],"description":"Default z"},
-        "sides":{"type":"integer","description":"Sides of round shapes, 3-64, default 16"},
+        "sides":{"type":"integer","description":"Sides of round shapes, 3-64; giving it leaves vertices off the grid"},
         "thickness":{"type":"number","description":"Pipe and arch wall thickness, default 16"},
         "spandrels":{"type":"boolean"},
         "material":{"$ref":"#/$defs/material"}}})",
@@ -4052,38 +4110,68 @@ const std::vector<Tool>& tools()
           {
             return errorResult("'sides' must be 3-64 and 'thickness' positive");
           }
-          const auto circle = mdl::CircleShape{mdl::EdgeAlignedCircle{size_t(sides)}};
-
-          if (type == "cylinder")
-          {
-            addOne(builder.createCylinder(*bounds, circle, axis, material));
-          }
-          else if (type == "cone")
-          {
-            addOne(builder.createCone(*bounds, circle, axis, material));
-          }
-          else if (type == "sphere")
-          {
-            addOne(builder.createUvSphere(
-              *bounds, circle, size_t(std::max(2, sides / 2)), axis, material));
-          }
-          else if (type == "pipe")
-          {
-            addMany(
-              builder.createHollowCylinder(*bounds, thickness, circle, axis, material));
-          }
-          else if (type == "arch")
-          {
-            addMany(builder.createArch(*bounds, thickness, circle, axis, material));
-            if (args["spandrels"].toBool())
-            {
-              addMany(builder.createSpandrelForArch(
-                *bounds, thickness, circle, axis, material));
-            }
-          }
-          else
+          if (!std::set<QString>{"cylinder", "cone", "sphere", "pipe", "arch"}.contains(
+                type))
           {
             return errorResult("Unknown shape type: " + type);
+          }
+          const auto build = [&](const mdl::CircleShape& circle) {
+            brushes.clear();
+            errors.clear();
+            if (type == "cylinder")
+            {
+              addOne(builder.createCylinder(*bounds, circle, axis, material));
+            }
+            else if (type == "cone")
+            {
+              addOne(builder.createCone(*bounds, circle, axis, material));
+            }
+            else if (type == "sphere")
+            {
+              addOne(builder.createUvSphere(
+                *bounds, circle, size_t(std::max(2, sides / 2)), axis, material));
+            }
+            else if (type == "pipe")
+            {
+              addMany(
+                builder.createHollowCylinder(*bounds, thickness, circle, axis, material));
+            }
+            else
+            {
+              addMany(builder.createArch(*bounds, thickness, circle, axis, material));
+              if (args["spandrels"].toBool())
+              {
+                addMany(builder.createSpandrelForArch(
+                  *bounds, thickness, circle, axis, material));
+              }
+            }
+          };
+          const auto onGrid = [&] {
+            return std::ranges::all_of(brushes, [](const auto& brush) {
+              return std::ranges::all_of(brush.vertexPositions(), [](const auto& v) {
+                return vm::is_equal(v, vm::round(v), 0.001);
+              });
+            });
+          };
+          // Without 'sides', use the editor's scalable circles, which keep vertices on
+          // whole units when the box allows it (off-grid vertices are problems, and
+          // cutting through them makes more), with as many sides as still do.
+          auto built = false;
+          if (!args.contains("sides"))
+          {
+            for (const auto precision : {size_t{2}, size_t{1}, size_t{0}})
+            {
+              build(mdl::ScalableCircle{precision});
+              if (errors.isEmpty() && !brushes.empty() && onGrid())
+              {
+                built = true;
+                break;
+              }
+            }
+          }
+          if (!built)
+          {
+            build(mdl::EdgeAlignedCircle{size_t(sides)});
           }
         }
 
@@ -4374,6 +4462,38 @@ QJsonObject withDefs(QJsonObject schema)
   return schema;
 }
 
+/** Where below 'schema' an argument named 'key' is taken, such as voids[], or nothing. */
+std::optional<QString> argumentPlace(
+  QJsonObject schema, const QJsonObject& defs, const QString& key, const QString& path)
+{
+  if (const auto ref = schema["$ref"].toString(); ref.startsWith("#/$defs/"))
+  {
+    schema = defs[ref.mid(8)].toObject();
+  }
+  if (schema.contains("items"))
+  {
+    return argumentPlace(schema["items"].toObject(), defs, key, path + "[]");
+  }
+  const auto properties = schema["properties"].toObject();
+  if (properties.contains(key) && !path.isEmpty())
+  {
+    return path;
+  }
+  for (auto it = properties.begin(); it != properties.end(); ++it)
+  {
+    const auto place = argumentPlace(
+      it.value().toObject(),
+      defs,
+      key,
+      path.isEmpty() ? it.key() : path + "." + it.key());
+    if (place)
+    {
+      return place;
+    }
+  }
+  return std::nullopt;
+}
+
 /**
  * Finds the first argument that the schema doesn't know, so that a misplaced one (such as
  * a room's field given to the whole call) is an error instead of being ignored.
@@ -4410,8 +4530,14 @@ QString unknownArgument(
       const auto name = path.isEmpty() ? it.key() : path + "." + it.key();
       if (!properties.contains(it.key()))
       {
-        return QString{"unknown argument '%1'; the arguments there are %2"}.arg(name).arg(
-          properties.keys().join(", "));
+        auto error =
+          QString{"unknown argument '%1'; the arguments there are %2"}.arg(name).arg(
+            properties.keys().join(", "));
+        if (const auto place = argumentPlace(schema, defs, it.key(), path))
+        {
+          error += QString{"; '%1' goes in %2"}.arg(it.key()).arg(*place);
+        }
+        return error;
       }
       const auto found =
         unknownArgument(it.value(), properties[it.key()].toObject(), defs, name);

@@ -112,7 +112,7 @@ call("undo")
 # round shapes don't report their non-integer vertices, nor headroom on a pipe's facets
 assert problems(call("create_shape", type="cylinder", min=[600, 100, 0], max=[648, 148, 32], material="metal_plate")) == []
 call("undo")
-assert problems(call("create_shape", type="pipe", axis="x", min=[600, 150, 16], max=[700, 182, 48], thickness=8,
+assert problems(call("create_shape", type="pipe", axis="x", min=[600, 150, 16], max=[700, 182, 48], thickness=8, sides=16,
                      material="rust")) == []
 assert any("non-integer" in i["issue"] for i in data(call("list_issues", limit=500))["issues"])
 call("undo")

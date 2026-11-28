@@ -1,10 +1,10 @@
-name: CI
+name: TrenchBroom MCP CI
 on:
   push:
     tags:
       - '**'
     branches:
-      - master
+      - mcp-server
   pull_request:
 
 permissions:

@@ -102,7 +102,7 @@ jobs:
         run: ccache --show-stats
 
       - name: Save ccache
-        if: ${{ success() && github.ref == 'refs/heads/master' }}
+        if: ${{ success() && github.ref == 'refs/heads/mcp-server' }}
         uses: ./.github/actions/ccache-save
         with:
           os: ${{ matrix.os }}

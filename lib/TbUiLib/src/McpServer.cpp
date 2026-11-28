@@ -2125,9 +2125,9 @@ const std::vector<Tool>& tools()
           std::erase_if(staying, past);
           const auto passes = std::ranges::any_of(vertices, [&](const auto& vertex) {
             return std::ranges::any_of(staying, [&](const auto& other) {
-              const auto moved = vertex[size_t(axis)] + by;
+              const auto movedTo = vertex[size_t(axis)] + by;
               const auto stays = other[size_t(axis)];
-              return side == "+" ? moved <= stays : moved >= stays;
+              return side == "+" ? movedTo <= stays : movedTo >= stays;
             });
           });
           const auto result =
@@ -3091,9 +3091,9 @@ const std::vector<Tool>& tools()
         // wall brushes also span the opening's thickness (its thinnest side), unlike the
         // end of a passage that only butts against it
         const auto size = old->size();
-        const auto thickness = size.x() <= size.y() && size.x() <= size.z() ? 0
-                               : size.y() <= size.z()                       ? 1
-                                                                            : 2;
+        const auto thickness = size.x() <= size.y() && size.x() <= size.z() ? size_t(0)
+                               : size.y() <= size.z()                       ? size_t(1)
+                                                                            : size_t(2);
         auto around = std::vector<mdl::BrushNode*>{};
         std::ranges::copy_if(world, std::back_inserter(around), [&](auto* node) {
           const auto& bounds = node->logicalBounds();

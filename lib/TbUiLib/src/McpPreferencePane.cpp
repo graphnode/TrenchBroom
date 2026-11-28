@@ -40,8 +40,8 @@ McpPreferencePane::McpPreferencePane(AppController& appController, QWidget* pare
 {
   auto& server = appController.mcpServer();
   m_status = new QLabel{server.status()};
-  connect(&server, &McpServer::statusChanged, this, [this, server = &server]() {
-    m_status->setText(server->status());
+  connect(&server, &McpServer::statusChanged, this, [this, &server]() {
+    m_status->setText(server.status());
   });
 
   m_info = new QLabel{};

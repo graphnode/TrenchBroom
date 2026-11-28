@@ -128,6 +128,18 @@ TEST_CASE("intersection")
     CER_CHECK(containsPoint(square(), vec3d{0.0, -1.0, 0.0}));
   }
 
+  SECTION("polygon_with_a_vertex_level_with_the_point")
+  {
+    // a thin triangle pointing at the point, as a cone's side does at its tip
+    constexpr auto thin = std::array{
+      vec3d{316.0, 0.0, 0.0}, vec3d{700.0, -24.0, 0.0}, vec3d{700.0, 24.0, 0.0}};
+    CER_CHECK_FALSE(containsPoint(thin, vec3d{0.0, 0.0, 0.0}));
+    CER_CHECK(containsPoint(thin, vec3d{500.0, 0.0, 0.0}));
+    CER_CHECK_FALSE(containsPoint(thin, vec3d{800.0, 0.0, 0.0}));
+    CER_CHECK_FALSE(containsPoint(square(), vec3d{-2.0, 1.0, 0.0}));
+    CER_CHECK_FALSE(containsPoint(square(), vec3d{2.0, -1.0, 0.0}));
+  }
+
   SECTION("triangle_contains_origin")
   {
     CER_CHECK(containsPoint(triangle(), vec3d{0.0, 0.0, 0.0}));

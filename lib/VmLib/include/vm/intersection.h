@@ -72,11 +72,17 @@ constexpr int handle_polygon_edge_intersection(const vec<T, 3>& v0, const vec<T,
    * or zero.
    */
 
-  // Does Y segment covered by the given edge touch the X axis at all?
+  // An edge on the X axis contains the origin if it spans it.
   if (
-    (is_zero(v0.y(), constants<T>::almost_zero())
-     && is_zero(v1.y(), constants<T>::almost_zero()))
-    || (v0.y() > T(0) && v1.y() > T(0)) || (v0.y() < T(0) && v1.y() < T(0)))
+    is_zero(v0.y(), constants<T>::almost_zero())
+    && is_zero(v1.y(), constants<T>::almost_zero()))
+  {
+    return min(v0.x(), v1.x()) <= T(0) && max(v0.x(), v1.x()) >= T(0) ? -1 : 0;
+  }
+
+  // Does Y segment covered by the given edge cross the X axis at all? A vertex on the
+  // axis counts as negative, so that the two edges meeting there don't both count.
+  if ((v0.y() > T(0)) == (v1.y() > T(0)))
   {
     return 0;
   }

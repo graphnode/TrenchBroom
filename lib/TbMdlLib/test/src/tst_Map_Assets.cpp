@@ -594,6 +594,50 @@ TEST_CASE("Map_Assets")
     CHECK(model->data()->surfaces().front().skin(0)->texture()->width() == 128);
   }
 
+  SECTION("Entity bounds include models that are loaded after the entity got them")
+  {
+    auto env = fs::TestEnvironment{};
+    env.createDirectory("progs");
+    std::filesystem::copy_file(
+      getFixtureRoot() / "test/mdl/LoadMdlModel/armor.mdl",
+      env.dir() / "progs/armor.mdl");
+    std::filesystem::copy_file(
+      getFixtureRoot() / "test/mdl/Palette/palette.lmp", env.dir() / "palette.lmp");
+
+    env.createFile(
+      "Test.fgd", R"(@PointClass model("progs/armor.mdl") = item_armor1 : "Armor" [])");
+
+    auto gameConfig = DefaultGameInfo.gameConfig;
+    gameConfig.materialConfig.palette = "palette.lmp";
+
+    auto fixtureConfig = MapFixtureConfig{};
+    fixtureConfig.gameInfo = detail::makeGameInfoFixture(gameConfig, env.dir());
+
+    auto& map = fixture.create(fixtureConfig);
+    setEntityDefinitionFile(
+      map, EntityDefinitionFileSpec::makeExternal(env.dir() / "Test.fgd"));
+
+    const auto* definition = map.entityDefinitionManager().definition("item_armor1");
+    REQUIRE(definition != nullptr);
+
+    auto* entityNode = createPointEntity(map, *definition, vm::vec3d{0, 0, 0});
+    REQUIRE(entityNode != nullptr);
+    REQUIRE(entityNode->entity().model() != nullptr);
+    REQUIRE(entityNode->entity().model()->data() == nullptr);
+
+    const auto boundsWithoutModel = entityNode->physicalBounds();
+
+    auto gl = gl::TestGl{};
+    const auto processContext = gl::ProcessContext{gl, [](auto, auto) {}};
+    gl::processResourcesSync(map.resourceManager(), processContext);
+
+    REQUIRE(entityNode->entity().model()->data() != nullptr);
+    CHECK(entityNode->physicalBounds() != boundsWithoutModel);
+    CHECK(
+      entityNode->physicalBounds()
+      == vm::merge(entityNode->logicalBounds(), entityNode->modelBounds()));
+  }
+
   SECTION("reloadAssets picks up entity definition changes on disk")
   {
     const auto fgdFilename = "Test.fgd";

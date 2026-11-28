@@ -330,6 +330,9 @@ private:
   void updateFaceTagsAfterResourcesWhereProcessed(
     const std::vector<gl::ResourceId>& resourceIds);
 
+  void updateEntityBoundsAfterResourcesWereProcessed(
+    const std::vector<gl::ResourceId>& resourceIds);
+
 private: // validation
   void registerValidators();
 

@@ -39,6 +39,7 @@
 #include "mdl/EntityDefinitionManager.h"
 #include "mdl/EntityDefinitionUtils.h"
 #include "mdl/EntityLinkManager.h"
+#include "mdl/EntityModel.h"
 #include "mdl/EntityModelManager.h"
 #include "mdl/EntityNode.h"
 #include "mdl/EnvironmentConfig.h"
@@ -1189,6 +1190,31 @@ void Map::updateFaceTagsAfterResourcesWhereProcessed(
     [](PatchNode&) {}));
 }
 
+void Map::updateEntityBoundsAfterResourcesWereProcessed(
+  const std::vector<gl::ResourceId>& resourceIds)
+{
+  // An entity's physical bounds include its model, but the model's data is loaded in
+  // the background and may arrive after the entity got the model, so the bounds must
+  // be recomputed once it has.
+
+  const auto resourceIdSet =
+    std::unordered_set<gl::ResourceId>{resourceIds.begin(), resourceIds.end()};
+
+  worldNode().accept(kdl::overload(
+    [](auto&& thisLambda, WorldNode& worldNode) { worldNode.visitChildren(thisLambda); },
+    [](auto&& thisLambda, LayerNode& layerNode) { layerNode.visitChildren(thisLambda); },
+    [](auto&& thisLambda, GroupNode& groupNode) { groupNode.visitChildren(thisLambda); },
+    [&](EntityNode& entityNode) {
+      if (const auto* model = entityNode.entity().model();
+          model && resourceIdSet.contains(model->dataResource().id()))
+      {
+        entityNode.setModel(model);
+      }
+    },
+    [](BrushNode&) {},
+    [](PatchNode&) {}));
+}
+
 void Map::registerValidators()
 {
   m_worldNode->registerValidator(std::make_unique<MissingClassnameValidator>());
@@ -1706,6 +1732,7 @@ void Map::brushFacesDidChange(const std::vector<BrushFaceHandle>& brushFaces)
 void Map::resourcesWereProcessed(const std::vector<gl::ResourceId>& resourceIds)
 {
   updateFaceTagsAfterResourcesWhereProcessed(resourceIds);
+  updateEntityBoundsAfterResourcesWereProcessed(resourceIds);
 }
 
 void Map::selectionWillChange()

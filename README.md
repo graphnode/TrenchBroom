@@ -34,7 +34,7 @@ The tools act on the map in the front window. Each call is a single step in the 
 
 | Area | Tools |
 |---|---|
-| Inspect | `get_map_info` (including groups and the game's brush entity classes), `list_entities`, `list_brushes` (filter by box or material, optionally with exact faces), `list_materials`, `list_entity_definitions`, `probe` (floor, ceiling, headroom and whether the player fits at a point), `list_issues` (the editor's issue browser) |
+| Inspect | `get_map_info` (including groups and the game's brush entity classes), `list_entities`, `list_brushes` (filter by box or material, optionally with exact faces), `list_materials`, `list_entity_definitions`, `probe` (floor, ceiling, headroom and whether the player fits at a point, and which entities' models are in the way), `list_issues` (the editor's issue browser) |
 | Select | `select` (all, none, invert, classname, material, group, everything inside a box), `group_selection`, `ungroup_selection`, `open_group`, `close_group` |
 | Build | `build_voids` (rooms from their air space, see below), `carve_opening` (doors and windows), `create_shape` (stairs, ramp, cylinder, cone, sphere, pipe, arch), `create_box_brush`, `create_brush_from_points`, `create_entity` |
 | Edit | `set_entity_property`, `set_material`, `set_face_materials` (by face direction), `translate_selection`, `rotate_selection`, `scale_selection`, `duplicate_selection`, `delete_selection`, `csg` (merge, subtract, intersect, hollow with a wall thickness) |
@@ -45,7 +45,7 @@ The tools act on the map in the front window. Each call is a single step in the 
 
 The server also tells agents the suggested workflow on connect, and `get_map_info` reports the player's size from the game's player start, so agents scale rooms and doors to the game. `build_voids` and `carve_opening` can also fill each room or opening with a brush entity (`fill`), for games that mark open space with one; agents are told to look for such a class before building.
 
-Every edit also reports the problems it causes, checked on what it added or changed: overlapping world brushes, entities stuck in brushes or in each other, walkable surfaces with less headroom than the player is tall, and new editor issues (except empty property values and non-integer vertices, which `list_issues` still lists).
+Every edit also reports the problems it causes, checked on what it added or changed: overlapping world brushes, entities stuck in brushes or in each other (by the size of their models, not just their class's box), walkable surfaces with less headroom than the player is tall, and new editor issues (except empty property values and non-integer vertices, which `list_issues` still lists).
 
 ### Security
 

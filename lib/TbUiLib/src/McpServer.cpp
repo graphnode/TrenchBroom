@@ -22,6 +22,7 @@
 #include <QApplication>
 #include <QBuffer>
 #include <QDebug>
+#include <QElapsedTimer>
 #include <QFontMetricsF>
 #include <QHttpServer>
 #include <QHttpServerRequest>
@@ -33,6 +34,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
+#include <QScopeGuard>
 #include <QTcpServer>
 #include <QUrl>
 
@@ -41,6 +43,7 @@
 #include "gl/Material.h"
 #include "gl/MaterialManager.h"
 #include "gl/PerspectiveCamera.h"
+#include "gl/ResourceManager.h"
 #include "gl/Texture.h"
 #include "mdl/Brush.h"
 #include "mdl/BrushBuilder.h"
@@ -380,6 +383,26 @@ bool boxesOverlap(const vm::bbox3d& a, const vm::bbox3d& b)
     }
   }
   return true;
+}
+
+/**
+ * The space an entity takes up: its model's when the model is loaded, since the class's
+ * box doesn't turn with the entity and may only be a marker; its bounds otherwise.
+ */
+const vm::bbox3d& occupiedBounds(const mdl::EntityNode& node)
+{
+  return node.entity().modelFrame() ? node.modelBounds() : node.physicalBounds();
+}
+
+/**
+ * The space an entity takes up, less up to a unit on each side: models often dip a
+ * little into the floor or a wall they stand against, which isn't a problem.
+ */
+vm::bbox3d solidBounds(const mdl::EntityNode& node)
+{
+  const auto& bounds = occupiedBounds(node);
+  const auto margin = vm::min(bounds.size() / 4.0, vm::vec3d{1, 1, 1});
+  return vm::bbox3d{bounds.min + margin, bounds.max - margin};
 }
 
 bool hasVolume(const vm::bbox3d& box)
@@ -978,7 +1001,7 @@ QJsonObject renderView(
   painter.setBrush(QColor{30, 160, 60, 60});
   for (const auto* node : pointEntities)
   {
-    const auto& bounds = node->logicalBounds();
+    const auto& bounds = occupiedBounds(*node);
     if (!inRegion(bounds))
     {
       continue;
@@ -1297,7 +1320,7 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
     }
     for (const auto* entity : points)
     {
-      if (brushOverlapsBox(map, brush->brush(), entity->logicalBounds()))
+      if (brushOverlapsBox(map, brush->brush(), solidBounds(*entity)))
       {
         stuck(*entity, *brush);
       }
@@ -1307,15 +1330,14 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
   {
     for (const auto* brush : world)
     {
-      if (brushOverlapsBox(map, brush->brush(), entity->logicalBounds()))
+      if (brushOverlapsBox(map, brush->brush(), solidBounds(*entity)))
       {
         stuck(*entity, *brush);
       }
     }
     for (const auto* other : points)
     {
-      if (
-        other != entity && boxesOverlap(entity->logicalBounds(), other->logicalBounds()))
+      if (other != entity && boxesOverlap(solidBounds(*entity), solidBounds(*other)))
       {
         report(entity, other, describe(*entity) + " overlaps " + describe(*other));
       }
@@ -1470,7 +1492,9 @@ const std::vector<Tool>& tools()
     {
       "list_entities",
       "Lists entities (not worldspawn) with classname, properties, bounds and whether "
-      "they are selected. Optionally filter by classname or by a box they intersect.",
+      "they are selected. Bounds are those of the entity's model, turned by its angle, "
+      "when it has one: the class's box may only be a marker. Optionally filter by "
+      "classname or by a box they intersect.",
       R"({"type":"object","properties":{
         "classname":{"type":"string","description":"Only list entities with this classname"},
         "within":{"$ref":"#/$defs/box"},
@@ -1491,7 +1515,7 @@ const std::vector<Tool>& tools()
         {
           if (
             (!classname.empty() && node->entity().classname() != classname)
-            || (within && !within->intersects(node->logicalBounds())))
+            || (within && !within->intersects(occupiedBounds(*node))))
           {
             continue;
           }
@@ -1501,7 +1525,7 @@ const std::vector<Tool>& tools()
               QJsonObject{
                 {"classname", qs(node->entity().classname())},
                 {"properties", properties(node->entity())},
-                {"bounds", toJson(node->logicalBounds())},
+                {"bounds", toJson(occupiedBounds(*node))},
                 {"brushes", qsizetype(node->childCount())},
                 {"selected", node->selected()},
               });
@@ -2103,7 +2127,10 @@ const std::vector<Tool>& tools()
       "Reports what is at each point: the brushes and entities containing it, the floor "
       "below and ceiling above (the nearest world brush surfaces straight down and up) "
       "with the headroom between them, and whether the player fits standing on that "
-      "floor. Use it to check heights, headroom and where things can stand.",
+      "floor, clear of world brushes. 'entitiesInTheWay' lists entities whose models "
+      "take up the player's space there: whether they block depends on the game (a "
+      "prop may, a door in its doorway is expected). Use it to check heights, headroom, "
+      "doorways and where things can stand.",
       R"({"type":"object","required":["points"],"properties":{
         "points":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}})",
       [](MapWindow& window, const Args& args) {
@@ -2134,7 +2161,7 @@ const std::vector<Tool>& tools()
           }
           for (const auto* node : pointEntityNodes(map))
           {
-            if (node->logicalBounds().contains(*point))
+            if (occupiedBounds(*node).contains(*point))
             {
               inside.append(describe(*node));
             }
@@ -2174,6 +2201,23 @@ const std::vector<Tool>& tools()
             if (!blocked.isEmpty())
             {
               result["blockedBy"] = blocked;
+            }
+            // Whether an entity blocks the player depends on the game: a prop may, a
+            // door in its doorway is expected. So they are listed, not counted.
+            auto inTheWay = QJsonArray{};
+            for (const auto* node : pointEntityNodes(map))
+            {
+              if (
+                node->entity().classname() != "info_player_start"
+                && boxesOverlap(solidBounds(*node), box))
+              {
+                inTheWay.append(
+                  describe(*node) + " at " + boundsText(occupiedBounds(*node)));
+              }
+            }
+            if (!inTheWay.isEmpty())
+            {
+              result["entitiesInTheWay"] = inTheWay;
             }
           }
           results.append(result);
@@ -3157,8 +3201,34 @@ QJsonArray toolList()
   return result;
 }
 
+/**
+ * Models load in the background, and entities are only measured by their models once
+ * those are in. This lets the editor's resource timer run for a moment, without user
+ * input, so that models an edit just started using are loaded.
+ */
+void waitForResources(mdl::Map& map)
+{
+  constexpr auto timeoutMs = 2000;
+  auto timer = QElapsedTimer{};
+  timer.start();
+  while (map.resourceManager().needsProcessing() && timer.elapsed() < timeoutMs)
+  {
+    QApplication::processEvents(
+      QEventLoop::ExcludeUserInputEvents | QEventLoop::WaitForMoreEvents);
+  }
+}
+
 QJsonObject callTool(AppController& appController, const QJsonObject& params)
 {
+  // Waiting for resources runs the event loop, which may deliver another request.
+  static auto calling = false;
+  if (calling)
+  {
+    return errorResult("Another tool call is still running; try again shortly");
+  }
+  calling = true;
+  const auto done = qScopeGuard([] { calling = false; });
+
   const auto name = params["name"].toString();
   const auto* tool = findTool(name);
   if (!tool)
@@ -3189,6 +3259,7 @@ QJsonObject callTool(AppController& appController, const QJsonObject& params)
     auto& map = window->document().map();
     if (tool->kind == Kind::ReadOnly)
     {
+      waitForResources(map);
       return tool->call(*window, params["arguments"].toObject());
     }
     const auto changed = ChangedNodes{map};
@@ -3197,6 +3268,7 @@ QJsonObject callTool(AppController& appController, const QJsonObject& params)
     {
       return result;
     }
+    waitForResources(map);
     // capped so that a broken map doesn't flood the reply
     constexpr auto maxProblems = 20;
     auto problems = findProblems(map, changed.nodes(map));

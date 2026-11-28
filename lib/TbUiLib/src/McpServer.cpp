@@ -104,6 +104,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <unordered_map>
 #include <variant>
 
 namespace tb::ui
@@ -117,7 +118,8 @@ using StatusCode = QHttpServerResponse::StatusCode;
 constexpr auto Instructions =
   "Edits the map open in the TrenchBroom level editor. +z is up. How large a map unit "
   "is differs between games: get_map_info reports the player's size from the game's "
-  "player start, so scale steps, doorways, corridors and rooms to it. Keep "
+  "player start, and the game may say more in worldspawnDescription, so scale "
+  "steps, doorways, corridors and rooms to it. Keep "
   "coordinates on the grid.\n"
   "Before building, read the brush entity classes in get_map_info: games often need "
   "one to mark open space or volumes, and then rooms and doorways must be filled with "
@@ -126,6 +128,10 @@ constexpr auto Instructions =
   "arches and details with create_shape, cut doors with carve_opening, texture with "
   "set_face_materials, and check the result with render_view (exact labelled plans) "
   "and screenshot (which can look from anywhere without moving the user's view). "
+  "To change existing rooms, stretch moves everything past a plane, so brushes "
+  "crossing it, like walls, floors and fill, get longer or shorter: it makes rooms "
+  "bigger or smaller and moves them with what's in them; move_opening moves a doorway "
+  "along a wall, or the gap where a moved passage meets one. "
   "batch makes several calls one undo step. While "
   "a group is open (open_group), everything created goes into it.\n"
   "Edits report the problems they cause (overlapping brushes, entities stuck in "
@@ -357,18 +363,58 @@ std::vector<mdl::BrushNode*> structuralBrushNodes(mdl::Map& map)
   return result;
 }
 
+/**
+ * An id for a brush or entity, so that an agent can refer to one it listed. It stays the
+ * same while the editor runs, also when the node is moved or changed, but a brush that
+ * is cut or replaced becomes new brushes with new ids.
+ */
+qint64 nodeId(const mdl::Node& node)
+{
+  // ponytail: keyed by address; removed nodes live on in the undo stack, so an address
+  // is only reused after the undo history drops a node, and then an old id could find
+  // the new node
+  static auto ids = std::unordered_map<const mdl::Node*, qint64>{};
+  static auto next = qint64{1};
+  const auto [it, added] = ids.try_emplace(&node, next);
+  next += added ? 1 : 0;
+  return it->second;
+}
+
+/** The brushes and entities in the map with the given ids. */
+std::vector<mdl::Node*> nodesWithIds(mdl::Map& map, const std::set<qint64>& ids)
+{
+  auto result = std::vector<mdl::Node*>{};
+  for (auto* node : allBrushNodes(map))
+  {
+    if (ids.contains(nodeId(*node)))
+    {
+      result.push_back(node);
+    }
+  }
+  for (auto* node : allEntityNodes(map))
+  {
+    if (ids.contains(nodeId(*node)))
+    {
+      result.push_back(node);
+    }
+  }
+  return result;
+}
+
 /** Describes where a brush lives, for error messages. */
 QString describe(const mdl::Map& map, const mdl::BrushNode& node)
 {
   const auto* entity = node.entity();
   const auto* group = node.containingGroup();
+  const auto id = QString{" (id %1)"}.arg(nodeId(node));
   if (entity && entity != &map.worldNode())
   {
     return "a brush of " + qs(entity->entity().classname())
-           + (group ? " in group '" + qs(group->group().name()) + "'" : QString{});
+           + (group ? " in group '" + qs(group->group().name()) + "'" : QString{}) + id;
   }
-  return group ? "a brush of group '" + qs(group->group().name()) + "'"
-               : QString{"a world brush"};
+  return (group ? "a brush of group '" + qs(group->group().name()) + "'"
+                : QString{"a world brush"})
+         + id;
 }
 
 /** Whether two boxes share some volume (touching is not enough). */
@@ -1156,7 +1202,8 @@ std::vector<mdl::EntityNode*> pointEntityNodes(mdl::Map& map)
 
 QString describe(const mdl::EntityNode& node)
 {
-  return qs(node.entity().classname()) + " at " + pointText(node.entity().origin());
+  return qs(node.entity().classname()) + QString{" (id %1)"}.arg(nodeId(node)) + " at "
+         + pointText(node.entity().origin());
 }
 
 QString describe(const mdl::Map& map, const mdl::Node& node)
@@ -1214,63 +1261,22 @@ bool insideBrush(mdl::Map& map, const vm::vec3d& point)
   });
 }
 
-/** Collects the nodes that are added or changed while it exists. */
-class ChangedNodes
-{
-public:
-  explicit ChangedNodes(mdl::Map& map)
-  {
-    const auto add = [&](const std::vector<mdl::Node*>& nodes) {
-      m_nodes.insert(nodes.begin(), nodes.end());
-    };
-    m_connections.push_back(map.nodesWereAddedNotifier.connect(add));
-    m_connections.push_back(map.nodesDidChangeNotifier.connect(add));
-    m_connections.push_back(
-      map.nodesWereRemovedNotifier.connect([&](const std::vector<mdl::Node*>& nodes) {
-        for (auto* node : nodes)
-        {
-          m_nodes.erase(node);
-        }
-      }));
-  }
-
-  /** The changed nodes that are still in the map, with their descendants. */
-  std::vector<mdl::Node*> nodes(const mdl::Map& map) const
-  {
-    auto inMap = std::vector<mdl::Node*>{};
-    for (auto* node : m_nodes)
-    {
-      const auto* root = node;
-      while (root->parent())
-      {
-        root = root->parent();
-      }
-      if (root == &map.worldNode())
-      {
-        inMap.push_back(node);
-      }
-    }
-    auto result = mdl::collectDescendants(inMap);
-    result.insert(result.end(), inMap.begin(), inMap.end());
-    return kdl::vec_sort_and_remove_duplicates(std::move(result));
-  }
-
-private:
-  // ponytail: a node freed during the call without being reported as removed would
-  // dangle; rolling back frees nodes, but tools that roll back fail, and failed calls
-  // aren't checked
-  std::set<mdl::Node*> m_nodes;
-  std::vector<NotifierConnection> m_connections;
-};
-
 /**
  * Finds what the changed nodes broke: world brushes overlapping each other, point
  * entities stuck in brushes or in each other, walkable surfaces with less headroom
  * than the player is tall, and the editor's own issues.
  */
-QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
+struct Problem
 {
-  auto problems = QStringList{};
+  /** What the problem is about: two nodes (the same one twice if only one) and a detail
+   * such as an issue type, so that it can be recognised after the nodes moved. */
+  std::tuple<const void*, const void*, int> key;
+  QString text;
+};
+
+std::vector<Problem> findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
+{
+  auto problems = std::vector<Problem>{};
   auto brushes = std::vector<const mdl::BrushNode*>{};
   auto entities = std::vector<const mdl::EntityNode*>{};
   for (const auto* node : changed)
@@ -1287,17 +1293,21 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
     }
   }
 
-  auto reported = std::set<std::pair<const void*, const void*>>{};
-  const auto report = [&](const void* a, const void* b, const QString& problem) {
-    if (reported.insert(std::minmax(a, b)).second)
-    {
-      problems.append(problem);
-    }
-  };
+  auto reported = std::set<std::tuple<const void*, const void*, int>>{};
+  const auto report =
+    [&](const void* a, const void* b, const int detail, const QString& problem) {
+      const auto [first, second] = std::minmax(a, b);
+      const auto key = std::tuple{first, second, detail};
+      if (reported.insert(key).second)
+      {
+        problems.push_back({key, problem});
+      }
+    };
   const auto stuck = [&](const mdl::EntityNode& entity, const mdl::BrushNode& brush) {
     report(
       &brush,
       &entity,
+      0,
       describe(entity) + " is stuck in " + describe(map, brush) + " at "
         + boundsText(brush.logicalBounds()));
   };
@@ -1313,6 +1323,7 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
         report(
           brush,
           other,
+          0,
           describe(map, *brush) + " at " + boundsText(brush->logicalBounds())
             + " overlaps " + describe(map, *other) + " at "
             + boundsText(other->logicalBounds()));
@@ -1339,7 +1350,7 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
     {
       if (other != entity && boxesOverlap(solidBounds(*entity), solidBounds(*other)))
       {
-        report(entity, other, describe(*entity) + " overlaps " + describe(*other));
+        report(entity, other, 0, describe(*entity) + " overlaps " + describe(*other));
       }
     }
   }
@@ -1353,8 +1364,10 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
     const auto narrowest = std::min(size[0].toDouble(), size[1].toDouble()) / 4;
     for (const auto* brush : brushes)
     {
-      for (const auto& face : brush->brush().faces())
+      const auto& faces = brush->brush().faces();
+      for (size_t i = 0; i < faces.size(); ++i)
       {
+        const auto& face = faces[i];
         const auto start = face.center() + vm::vec3d{0, 0, 0.01};
         const auto vertices = face.vertexPositions();
         const auto extent =
@@ -1369,8 +1382,9 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
             room && *room + 0.01 < height)
         {
           report(
-            &face,
-            &face,
+            brush,
+            brush,
+            -1 - int(i),
             QString{"Only %1 units of headroom above %2 (the player is %3 tall)"}
               .arg(*room + 0.01)
               .arg(pointText(face.center()))
@@ -1402,12 +1416,106 @@ QStringList findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
     {
       if (!issue->hidden() && !ignored.contains(issue->type()))
       {
-        report(issue, issue, describe(map, *node) + ": " + qs(issue->description()));
+        report(
+          node,
+          node,
+          issue->type(),
+          describe(map, *node) + ": " + qs(issue->description()));
       }
     }
   }
   return problems;
 }
+
+/** Collects the nodes that are added or changed while it exists. */
+class ChangedNodes
+{
+public:
+  explicit ChangedNodes(mdl::Map& map)
+  {
+    const auto add = [this](const std::vector<mdl::Node*>& nodes) {
+      m_nodes.insert(nodes.begin(), nodes.end());
+    };
+    m_connections.push_back(
+      map.nodesWereAddedNotifier.connect([this](const std::vector<mdl::Node*>& nodes) {
+        m_nodes.insert(nodes.begin(), nodes.end());
+        m_added.insert(nodes.begin(), nodes.end());
+      }));
+    // the problems that nodes had before this call first changed them aren't its doing
+    m_connections.push_back(map.nodesWillChangeNotifier.connect(
+      [this, &map](const std::vector<mdl::Node*>& nodes) {
+        auto all = mdl::collectDescendants(nodes);
+        all.insert(all.end(), nodes.begin(), nodes.end());
+        auto unseen = std::vector<mdl::Node*>{};
+        for (auto* node : all)
+        {
+          if (!m_added.contains(node) && m_seen.insert(node).second)
+          {
+            unseen.push_back(node);
+          }
+        }
+        for (const auto& problem : findProblems(map, unseen))
+        {
+          m_earlierProblems.insert(problem.key);
+        }
+      }));
+    m_connections.push_back(map.nodesDidChangeNotifier.connect(add));
+    m_connections.push_back(
+      map.nodesWereRemovedNotifier.connect([&](const std::vector<mdl::Node*>& nodes) {
+        for (auto* node : nodes)
+        {
+          m_nodes.erase(node);
+        }
+      }));
+  }
+
+  /** The changed nodes that are still in the map, with their descendants. */
+  std::vector<mdl::Node*> nodes(const mdl::Map& map) const
+  {
+    auto inMap = std::vector<mdl::Node*>{};
+    for (auto* node : m_nodes)
+    {
+      const auto* root = node;
+      while (root->parent())
+      {
+        root = root->parent();
+      }
+      if (root == &map.worldNode())
+      {
+        inMap.push_back(node);
+      }
+    }
+    auto result = mdl::collectDescendants(inMap);
+    result.insert(result.end(), inMap.begin(), inMap.end());
+    return kdl::vec_sort_and_remove_duplicates(std::move(result));
+  }
+
+  /** The problems of the changed nodes that they didn't have before. */
+  QStringList newProblems(mdl::Map& map) const
+  {
+    auto result = QStringList{};
+    for (const auto& problem : findProblems(map, nodes(map)))
+    {
+      if (!m_earlierProblems.contains(problem.key))
+      {
+        result.append(problem.text);
+      }
+    }
+    return result;
+  }
+
+private:
+  // ponytail: a node freed during the call without being reported as removed would
+  // dangle; rolling back frees nodes, but tools that roll back fail, and failed calls
+  // aren't checked
+  std::set<mdl::Node*> m_nodes;
+  std::set<mdl::Node*> m_added;
+  std::set<mdl::Node*> m_seen;
+  // ponytail: keys hold node addresses; removed nodes live on in the undo stack, so a
+  // new node can't reuse one during the call
+  std::set<std::tuple<const void*, const void*, int>> m_earlierProblems;
+  std::vector<NotifierConnection> m_connections;
+};
 
 // Tools
 
@@ -1435,7 +1543,8 @@ const std::vector<Tool>& tools()
     {
       "get_map_info",
       "Returns the open map's path, game, format, world bounds, worldspawn properties, "
-      "player size, the game's brush entity classes, object counts, groups, current "
+      "the game's description of worldspawn (which may give its scale), player size, "
+      "the game's brush entity classes, object counts, groups, current "
       "selection and undo state.",
       R"({"type":"object","properties":{}})",
       [](MapWindow& window, const Args&) {
@@ -1452,8 +1561,13 @@ const std::vector<Tool>& tools()
             });
         }
         auto brushEntities = QJsonArray{};
+        auto worldspawnDescription = QJsonValue{};
         for (const auto& definition : map.entityDefinitionManager().definitions())
         {
+          if (definition.name == mdl::EntityPropertyValues::WorldspawnClassname)
+          {
+            worldspawnDescription = qs(definition.description);
+          }
           if (
             mdl::getType(definition) == mdl::EntityDefinitionType::Brush
             && definition.name != mdl::EntityPropertyValues::WorldspawnClassname)
@@ -1474,6 +1588,7 @@ const std::vector<Tool>& tools()
           {"worldBounds", toJson(map.worldBounds())},
           {"currentMaterial", qs(map.currentMaterialName())},
           {"worldspawn", properties(map.worldNode().entity())},
+          {"worldspawnDescription", worldspawnDescription},
           {"playerSize", playerSize(map)},
           {"brushEntities", brushEntities},
           {"entityCount", qsizetype(allEntityNodes(map).size())},
@@ -1491,7 +1606,8 @@ const std::vector<Tool>& tools()
     },
     {
       "list_entities",
-      "Lists entities (not worldspawn) with classname, properties, bounds and whether "
+      "Lists entities (not worldspawn) with id, classname, properties, bounds and "
+      "whether "
       "they are selected. Bounds are those of the entity's model, turned by its angle, "
       "when it has one: the class's box may only be a marker. Optionally filter by "
       "classname or by a box they intersect.",
@@ -1523,6 +1639,7 @@ const std::vector<Tool>& tools()
           {
             entities.append(
               QJsonObject{
+                {"id", nodeId(*node)},
                 {"classname", qs(node->entity().classname())},
                 {"properties", properties(node->entity())},
                 {"bounds", toJson(occupiedBounds(*node))},
@@ -1537,7 +1654,8 @@ const std::vector<Tool>& tools()
     },
     {
       "list_brushes",
-      "Lists brushes with their bounds, materials, owning entity (worldspawn for world "
+      "Lists brushes with their id, bounds, materials, owning entity (worldspawn for "
+      "world "
       "brushes), group and whether they are selected. Optionally filter by a box they "
       "intersect or by material. 'detail' adds each face's outward normal, material "
       "and vertices, for exact shapes.",
@@ -1582,6 +1700,7 @@ const std::vector<Tool>& tools()
           {
             const auto* entity = node->entity();
             auto brush = QJsonObject{
+              {"id", nodeId(*node)},
               {"bounds", toJson(node->logicalBounds())},
               {"materials", QJsonArray::fromStringList(materials)},
               {"faces", qsizetype(node->brush().faceCount())},
@@ -1621,16 +1740,49 @@ const std::vector<Tool>& tools()
     {
       "select",
       "Changes the selection. Most editing tools act on the current selection. Mode "
-      "'bounds' selects every brush and point entity fully inside the given box; mode "
-      "'group' selects the groups with the given name.",
+      "'bounds' selects every group, brush and point entity fully inside the given box, "
+      "or partly with 'partly' (inside a closed group, only the group); mode 'group' "
+      "selects the groups with the given name; mode 'ids' selects the brushes and "
+      "entities with the ids from list_brushes and list_entities (open a closed group "
+      "first to select what's in it). For those three modes, 'operation' can add them to "
+      "the selection or remove them from it instead of replacing it.",
       R"({"type":"object","required":["mode"],"properties":{
-        "mode":{"type":"string","enum":["all","none","invert","classname","material","bounds","group"]},
+        "mode":{"type":"string","enum":["all","none","invert","classname","material","bounds","group","ids"]},
+        "ids":{"type":"array","items":{"type":"integer"}},
         "value":{"type":"string","description":"Classname, material or group name for those modes"},
-        "bounds":{"$ref":"#/$defs/box"}}})",
+        "bounds":{"$ref":"#/$defs/box"},
+        "partly":{"type":"boolean","description":"Mode bounds: also what is partly inside the box"},
+        "operation":{"type":"string","enum":["replace","add","remove"],"description":"Modes bounds and group, default replace"}}})",
       [](MapWindow& window, const Args& args) {
         auto& map = window.document().map();
         const auto mode = args["mode"].toString();
         const auto value = args["value"].toString().toStdString();
+        const auto operation = args["operation"].toString("replace");
+        if (operation != "replace" && operation != "add" && operation != "remove")
+        {
+          return errorResult("Unknown operation: " + operation);
+        }
+        const auto change = [&](const std::vector<mdl::Node*>& nodes) {
+          auto transaction = mdl::Transaction{map, "Select"};
+          if (operation == "remove")
+          {
+            mdl::deselectNodes(map, nodes);
+          }
+          else
+          {
+            if (operation == "replace")
+            {
+              mdl::deselectAll(map);
+            }
+            mdl::selectNodes(map, nodes);
+          }
+          transaction.commit();
+        };
+        if (
+          operation != "replace" && mode != "bounds" && mode != "group" && mode != "ids")
+        {
+          return errorResult("'operation' only works with modes bounds, group and ids");
+        }
 
         if (mode == "all")
         {
@@ -1664,11 +1816,22 @@ const std::vector<Tool>& tools()
             return errorResult("'bounds' must be {min:[x,y,z], max:[x,y,z]}");
           }
           const auto& editorContext = map.editorContext();
+          const auto partly = args["partly"].toBool();
+          const auto inside = [&](const vm::bbox3d& nodeBounds) {
+            return partly ? boxesOverlap(*bounds, nodeBounds)
+                          : bounds->contains(nodeBounds);
+          };
           auto nodes = std::vector<mdl::Node*>{};
+          for (auto* node : allGroupNodes(map))
+          {
+            if (inside(node->logicalBounds()) && editorContext.selectable(*node))
+            {
+              nodes.push_back(node);
+            }
+          }
           for (auto* node : allBrushNodes(map))
           {
-            if (
-              bounds->contains(node->logicalBounds()) && editorContext.selectable(*node))
+            if (inside(node->logicalBounds()) && editorContext.selectable(*node))
             {
               nodes.push_back(node);
             }
@@ -1676,16 +1839,40 @@ const std::vector<Tool>& tools()
           for (auto* node : allEntityNodes(map))
           {
             if (
-              !node->hasChildren() && bounds->contains(node->logicalBounds())
+              !node->hasChildren() && inside(occupiedBounds(*node))
               && editorContext.selectable(*node))
             {
               nodes.push_back(node);
             }
           }
-          auto transaction = mdl::Transaction{map, "Select"};
-          mdl::deselectAll(map);
-          mdl::selectNodes(map, nodes);
-          transaction.commit();
+          change(nodes);
+        }
+        else if (mode == "ids")
+        {
+          auto ids = std::set<qint64>{};
+          for (const auto& id : args["ids"].toArray())
+          {
+            ids.insert(id.toInteger());
+          }
+          const auto nodes = nodesWithIds(map, ids);
+          if (ids.empty() || nodes.size() != ids.size())
+          {
+            return errorResult(
+              QString{
+                "Only %1 of the %2 ids are in the map; list them again, since cutting "
+                "a brush gives its pieces new ids"}
+                .arg(nodes.size())
+                .arg(ids.size()));
+          }
+          for (const auto* node : nodes)
+          {
+            if (!map.editorContext().selectable(*node))
+            {
+              return errorResult(
+                QString{"%1 can't be selected; open its group first"}.arg(nodeId(*node)));
+            }
+          }
+          change(nodes);
         }
         else if (mode == "group")
         {
@@ -1701,10 +1888,7 @@ const std::vector<Tool>& tools()
           {
             return errorResult("No selectable group named '" + qs(value) + "'");
           }
-          auto transaction = mdl::Transaction{map, "Select"};
-          mdl::deselectAll(map);
-          mdl::selectNodes(map, nodes);
-          transaction.commit();
+          change(nodes);
         }
         else
         {
@@ -1874,6 +2058,125 @@ const std::vector<Tool>& tools()
       },
     },
     {
+      "stretch",
+      "Stretches the map at a plane across an axis, to make rooms bigger or smaller or "
+      "move them: everything past the plane on 'side' moves by 'by' along the axis, and "
+      "brushes crossing the plane get longer or shorter, so walls, floors, ceilings and "
+      "fills follow. Lay the plane through open space where only those cross it, not "
+      "through stairs or a prop, and limit it with 'within' to the room or area to "
+      "change: otherwise everything past the plane anywhere in the map moves. Vertices "
+      "exactly on the plane stay; entities move when their origin is past it, and "
+      "'within' takes what shares some volume with the box (touching isn't enough). "
+      "Example: to lower a room's ceiling at z 256 by 64, use "
+      "axis z, at 200, side +, by -64 and the room's bounds as 'within'.",
+      R"({"type":"object","required":["axis","at","side","by"],"properties":{
+        "axis":{"type":"string","enum":["x","y","z"]},
+        "at":{"type":"number","description":"Where the plane crosses the axis"},
+        "side":{"type":"string","enum":["+","-"],"description":"Which side of the plane moves"},
+        "by":{"type":"number","description":"How far it moves along the axis; negative moves toward -"},
+        "within":{"$ref":"#/$defs/box","description":"Only change brushes and entities overlapping this box when the call runs: in a batch, also what an earlier call moved into it"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto axisName = args["axis"].toString();
+        const auto axis = axisName == "x"   ? 0
+                          : axisName == "y" ? 1
+                          : axisName == "z" ? 2
+                                            : -1;
+        const auto side = args["side"].toString();
+        const auto by = args["by"].toDouble();
+        if (
+          axis < 0 || (side != "+" && side != "-") || !args["at"].isDouble() || by == 0.0)
+        {
+          return errorResult(
+            "Need 'axis' x, y or z, a number 'at', 'side' + or - and a non-zero 'by'");
+        }
+        const auto at = args["at"].toDouble();
+        const auto within =
+          args.contains("within") ? toBBox(args["within"]) : std::optional<vm::bbox3d>{};
+        if (args.contains("within") && !within)
+        {
+          return errorResult("'within' must be {min:[x,y,z], max:[x,y,z]}");
+        }
+        const auto inScope = [&](const vm::bbox3d& bounds) {
+          return !within || boxesOverlap(*within, bounds);
+        };
+        const auto past = [&](const vm::vec3d& point) {
+          return side == "+" ? point[size_t(axis)] > at : point[size_t(axis)] < at;
+        };
+        auto delta = vm::vec3d{0, 0, 0};
+        delta[size_t(axis)] = by;
+        const auto move = vm::translation_matrix(delta);
+
+        auto updates = std::vector<std::pair<mdl::Node*, mdl::NodeContents>>{};
+        auto failed = QStringList{};
+        auto moved = qsizetype{0};
+        auto stretched = qsizetype{0};
+        for (auto* node : allBrushNodes(map))
+        {
+          if (!inScope(node->logicalBounds()))
+          {
+            continue;
+          }
+          auto vertices = node->brush().vertexPositions();
+          std::erase_if(vertices, [&](const auto& vertex) { return !past(vertex); });
+          if (vertices.empty())
+          {
+            continue;
+          }
+          auto brush = node->brush();
+          const auto whole = vertices.size() == brush.vertexCount();
+          // a brush that crosses the plane turns inside out if what moves passes what
+          // stays, and the vertex move would quietly make a different brush of it
+          auto staying = brush.vertexPositions();
+          std::erase_if(staying, past);
+          const auto passes = std::ranges::any_of(vertices, [&](const auto& vertex) {
+            return std::ranges::any_of(staying, [&](const auto& other) {
+              const auto moved = vertex[size_t(axis)] + by;
+              const auto stays = other[size_t(axis)];
+              return side == "+" ? moved <= stays : moved >= stays;
+            });
+          });
+          const auto result =
+            whole ? brush.transform(map.worldBounds(), move, false)
+                  : brush.transformVertices(map.worldBounds(), vertices, move);
+          if (passes || !result)
+          {
+            failed.append(
+              describe(map, *node) + " at " + boundsText(node->logicalBounds()));
+            continue;
+          }
+          ++(whole ? moved : stretched);
+          updates.emplace_back(node, mdl::NodeContents{std::move(brush)});
+        }
+        for (auto* node : pointEntityNodes(map))
+        {
+          if (inScope(occupiedBounds(*node)) && past(node->entity().origin()))
+          {
+            auto entity = node->entity();
+            entity.setOrigin(entity.origin() + delta);
+            ++moved;
+            updates.emplace_back(node, mdl::NodeContents{std::move(entity)});
+          }
+        }
+        if (!failed.isEmpty())
+        {
+          return errorResult(
+            "Nothing changed: these brushes would turn inside out or fall apart, so the "
+            "plane or the distance must change: "
+            + failed.join("; "));
+        }
+        if (updates.empty())
+        {
+          return errorResult("Nothing is past the plane");
+        }
+        if (!mdl::updateNodeContents(map, "Stretch", std::move(updates)))
+        {
+          return errorResult("Could not stretch");
+        }
+        return jsonResult({{"moved", moved}, {"stretched", stretched}});
+      },
+    },
+    {
       "rotate_selection",
       "Rotates the selection around an axis. The center defaults to the selection's "
       "center.",
@@ -1901,13 +2204,27 @@ const std::vector<Tool>& tools()
     },
     {
       "scale_selection",
-      "Scales the selection by per-axis factors. The center defaults to the selection's "
-      "center.",
-      R"({"type":"object","required":["factors"],"properties":{
+      "Scales the selection by per-axis factors around 'center' (default: the "
+      "selection's center), or so that it fills 'bounds' exactly, such as to give one "
+      "brush new bounds.",
+      R"({"type":"object","properties":{
         "factors":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
-        "center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})",
+        "center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "bounds":{"$ref":"#/$defs/box"}}})",
       [](MapWindow& window, const Args& args) {
         auto& map = window.document().map();
+        if (args.contains("bounds"))
+        {
+          const auto bounds = toBBox(args["bounds"]);
+          const auto selected = map.selectionBounds();
+          if (!bounds || !hasVolume(*bounds) || !selected)
+          {
+            return errorResult(
+              "Need a selection and 'bounds' with min < max on every axis");
+          }
+          return boolResult(
+            mdl::scaleSelection(map, *selected, *bounds), "Could not scale selection");
+        }
         const auto factors = toVec3(args["factors"]);
         const auto center = transformationCenter(map, args);
         if (!factors || !center)
@@ -2735,6 +3052,198 @@ const std::vector<Tool>& tools()
       },
     },
     {
+      "move_opening",
+      "Moves an opening through a wall by 'by': a doorway or window, or the gap where a "
+      "room or passage meets the wall. The wall closes where the opening was, in the "
+      "wall's own materials, and opens where the opening goes; what lies wholly inside "
+      "the opening's box, such as a door or a fill entity, moves with it. 'min'/'max' is "
+      "the opening's box through the wall, as given to carve_opening. The wall is the "
+      "world brushes touching the box that span its thinnest side; only the wall's own "
+      "groups are cut, and brushes reaching into the box, like the end of a passage, "
+      "are left alone. To move a room or passage, move its group and what's in it "
+      "first, then move the openings in the walls it meets.",
+      R"({"type":"object","required":["min","max","by"],"properties":{
+        "min":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "max":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "by":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto old = toBBox(args);
+        const auto by = toVec3(args["by"]);
+        if (!old || !hasVolume(*old) || !by || *by == vm::vec3d{0, 0, 0})
+        {
+          return errorResult(
+            "Need 'min' and 'max' with min < max on every axis and a non-zero 'by'");
+        }
+        const auto moved = vm::bbox3d{old->min + *by, old->max + *by};
+        const auto world = structuralBrushNodes(map);
+
+        // the wall: brushes that touch the opening without reaching into it
+        const auto touches = [](const vm::bbox3d& a, const vm::bbox3d& b) {
+          constexpr auto epsilon = 0.01;
+          for (size_t i = 0; i < 3; ++i)
+          {
+            if (a.min[i] > b.max[i] + epsilon || b.min[i] > a.max[i] + epsilon)
+            {
+              return false;
+            }
+          }
+          return true;
+        };
+        auto errors = QStringList{};
+        const auto builder = brushBuilder(map);
+        auto probeBrush = unwrap(builder.createCuboid(*old, ""), errors);
+        if (!probeBrush)
+        {
+          return errorResult("Could not move the opening: " + errors.join("; "));
+        }
+        // wall brushes also span the opening's thickness (its thinnest side), unlike the
+        // end of a passage that only butts against it
+        const auto size = old->size();
+        const auto thickness = size.x() <= size.y() && size.x() <= size.z() ? 0
+                               : size.y() <= size.z()                       ? 1
+                                                                            : 2;
+        auto around = std::vector<mdl::BrushNode*>{};
+        std::ranges::copy_if(world, std::back_inserter(around), [&](auto* node) {
+          const auto& bounds = node->logicalBounds();
+          return touches(*old, bounds)
+                 && bounds.min[thickness] <= old->min[thickness] + 0.01
+                 && bounds.max[thickness] >= old->max[thickness] - 0.01
+                 && !brushesOverlap(map, node->brush(), *probeBrush);
+        });
+        if (around.empty())
+        {
+          return errorResult(
+            "No wall around that box; give the opening's box through the wall, as thick "
+            "as the wall");
+        }
+
+        // the opening's sides look like the wall's faces that face into it
+        auto jamb = map.currentMaterialName();
+        for (const auto& face : probeBrush->faces())
+        {
+          for (const auto* node : around)
+          {
+            if (const auto i = node->brush().findFace(face.boundary().flip()))
+            {
+              jamb = node->brush().face(*i).materialName();
+            }
+          }
+        }
+        const auto oldBrush = unwrap(builder.createCuboid(*old, jamb), errors);
+        const auto newBrush = unwrap(builder.createCuboid(moved, jamb), errors);
+        if (!oldBrush || !newBrush)
+        {
+          return errorResult("Could not move the opening: " + errors.join("; "));
+        }
+
+        // where the opening goes, the wall's own brushes are cut; brushes in the opening
+        // now, like the end of a passage that moved there first, are not the wall
+        auto parents = std::set<mdl::Node*>{};
+        for (const auto* node : around)
+        {
+          parents.insert(node->parent());
+        }
+        auto cut = std::vector<mdl::BrushNode*>{};
+        std::ranges::copy_if(world, std::back_inserter(cut), [&](auto* node) {
+          return parents.contains(node->parent())
+                 && brushesOverlap(map, node->brush(), *newBrush)
+                 && !brushesOverlap(map, node->brush(), *oldBrush);
+        });
+
+        // where the opening was, the wall closes around whatever is there now, and each
+        // face of the patch looks like the wall face in the same plane
+        auto subtrahends = std::vector<const mdl::Brush*>{&*newBrush};
+        for (const auto* node : world)
+        {
+          if (brushesOverlap(map, node->brush(), *oldBrush))
+          {
+            subtrahends.push_back(&node->brush());
+          }
+        }
+        auto patch = std::vector<std::unique_ptr<mdl::Node>>{};
+        for (auto& brush : subtractBrushes(map, *oldBrush, subtrahends, jamb, errors))
+        {
+          for (auto& face : brush.faces())
+          {
+            for (auto* node : around)
+            {
+              if (const auto i = node->brush().findFace(face.boundary()))
+              {
+                face.copyAttributes(node->brush().face(*i));
+                break;
+              }
+            }
+          }
+          patch.push_back(std::make_unique<mdl::BrushNode>(std::move(brush)));
+        }
+        // the patch goes where most of the wall's brushes are
+        auto* patchParent = around.front()->parent();
+        auto most = std::ptrdiff_t{0};
+        for (const auto* node : around)
+        {
+          const auto count = std::ranges::count_if(
+            around, [&](const auto* other) { return other->parent() == node->parent(); });
+          if (count > most)
+          {
+            most = count;
+            patchParent = node->parent();
+          }
+        }
+
+        // what is inside the opening moves with it
+        auto updates = std::vector<std::pair<mdl::Node*, mdl::NodeContents>>{};
+        for (auto* node : pointEntityNodes(map))
+        {
+          if (old->contains(occupiedBounds(*node)))
+          {
+            auto entity = node->entity();
+            entity.setOrigin(entity.origin() + *by);
+            updates.emplace_back(node, mdl::NodeContents{std::move(entity)});
+          }
+        }
+        for (auto* node : allBrushNodes(map))
+        {
+          if (node->entity() != &map.worldNode() && old->contains(node->logicalBounds()))
+          {
+            auto brush = node->brush();
+            if (!brush.transform(map.worldBounds(), vm::translation_matrix(*by), false))
+            {
+              return errorResult("Could not move " + describe(map, *node));
+            }
+            updates.emplace_back(node, mdl::NodeContents{std::move(brush)});
+          }
+        }
+        const auto movedCount = qsizetype(updates.size());
+        const auto patchCount = qsizetype(patch.size());
+
+        auto transaction = mdl::Transaction{map, "Move Opening"};
+        mdl::deselectAll(map);
+        if (!updates.empty() && !mdl::updateNodeContents(map, "Move", std::move(updates)))
+        {
+          transaction.cancel();
+          return errorResult("Could not move what is in the opening");
+        }
+        if (!patch.empty() && mdl::addNodes(map, *patchParent, std::move(patch)).empty())
+        {
+          transaction.cancel();
+          return errorResult("Could not close the wall");
+        }
+        carveBrushes(map, cut, {&*newBrush}, jamb, errors);
+        if (!errors.isEmpty())
+        {
+          transaction.cancel();
+          return errorResult("Could not move the opening: " + errors.join("; "));
+        }
+        return transaction.commit() ? jsonResult({
+                                        {"closedWith", patchCount},
+                                        {"cut", qsizetype(cut.size())},
+                                        {"movedWithIt", movedCount},
+                                      })
+                                    : errorResult(CommitError);
+      },
+    },
+    {
       "create_shape",
       "Creates a shape from brushes and selects it. Stairs and ramp run from 'from' (the "
       "floor point at the foot, centre of the bottom edge) to 'to' (the top, centre of "
@@ -3102,9 +3611,19 @@ const std::vector<Tool>& tools()
         auto images = QJsonArray{};
         for (qsizetype i = 0; i < calls.size(); ++i)
         {
-          const auto name = calls[i]["name"].toString();
+          // clients may give the name they know the tool by, such as mcp__server__tool
+          auto name = calls[i]["name"].toString();
+          if (const auto prefix = name.lastIndexOf("__"); prefix >= 0)
+          {
+            name = name.mid(prefix + 2);
+          }
           const auto* tool = findTool(name);
-          if (!tool || excluded.contains(name))
+          if (!tool)
+          {
+            transaction.cancel();
+            return errorResult(QString{"calls[%1]: no tool named '%2'"}.arg(i).arg(name));
+          }
+          if (excluded.contains(name))
           {
             transaction.cancel();
             return errorResult(
@@ -3271,7 +3790,7 @@ QJsonObject callTool(AppController& appController, const QJsonObject& params)
     waitForResources(map);
     // capped so that a broken map doesn't flood the reply
     constexpr auto maxProblems = 20;
-    auto problems = findProblems(map, changed.nodes(map));
+    auto problems = changed.newProblems(map);
     if (!problems.isEmpty())
     {
       const auto total = problems.size();

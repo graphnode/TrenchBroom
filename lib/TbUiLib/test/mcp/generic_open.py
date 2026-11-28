@@ -38,4 +38,28 @@ call("undo")
 call("build_voids", voids=[{"name": "canopy", "min": [0, 0, 0], "max": [256, 256, 128], "open": ["sides"]}])
 assert sorted(b["min"][2] for b in boxes()) == [-16, 128], boxes()
 
+# a house built later onto the street repaints only hidden faces it reuses, not the
+# street floor that also runs under its doorstep
+call("undo")
+call("build_voids", voids=[{"name": "street", "min": [0, 0, 0], "max": [1024, 256, 256], "open": ["top"]}],
+     materials={"walls": "brick", "floor": "street", "outside": "out"})
+call("build_voids", voids=[{"name": "house", "min": [128, 256, 0], "max": [384, 512, 192]}], carve=True,
+     materials={"walls": "plaster", "floor": "planks", "outside": "out"})
+assert_no_overlaps()
+street_floor = [b for b in data(call("list_brushes", limit=5000))["brushes"]
+                if b["group"] == "street" and b["bounds"]["max"][2] == 0]
+assert street_floor and all("planks" not in b["materials"] for b in street_floor), street_floor
+
+# without a caulk or outside material, a room's outer faces get its wall material, and a
+# room built later against that wall still repaints them
+call("undo")
+call("undo")
+info = data(call("get_map_info"))
+assert info["brushCount"] == 0, info
+call("build_voids", voids=[{"name": "a", "min": [0, 0, 0], "max": [256, 256, 128]}], materials={"walls": "brick"})
+call("build_voids", voids=[{"name": "b", "min": [272, 0, 0], "max": [528, 256, 128]}], materials={"walls": "plaster"})
+shared = [b for b in data(call("list_brushes", limit=5000))["brushes"]
+          if b["group"] == "a" and b["bounds"]["min"][0] == 256 and b["bounds"]["max"][0] == 272]
+assert len(shared) == 1 and "plaster" in shared[0]["materials"], shared
+
 print("OPEN OK")

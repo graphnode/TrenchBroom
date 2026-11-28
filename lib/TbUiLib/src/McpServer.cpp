@@ -133,8 +133,9 @@ constexpr auto Instructions =
   "crossing it, like walls, floors and fill, get longer or shorter: it makes rooms "
   "bigger or smaller and moves them with what's in them; move_opening moves a doorway "
   "along a wall, or the gap where a moved passage meets one. "
-  "batch makes several calls one undo step. While "
-  "a group is open (open_group), everything created goes into it.\n"
+  "batch makes several calls one undo step. To edit brushes inside a room's group, "
+  "select with 'inside' naming the group; while a group is open, everything created "
+  "goes into it, so select with 'inside' \"\" when done.\n"
   "Edits report the problems they cause (overlapping brushes, entities stuck in "
   "brushes or each other, too little headroom for the player, editor issues); fix "
   "them before moving on. probe checks floors, ceilings and whether the player fits "
@@ -847,18 +848,22 @@ struct RoomMaterials
  * The material a face gets: an inner material if any of it faces into one of the voids,
  * such as the wall of an earlier room that a new room reuses for part of its length.
  */
+/** The face's bounds, moved off the face and given some thickness along its normal. */
+vm::bbox3d faceFront(const mdl::BrushFace& face)
+{
+  const auto vertices = face.vertexPositions();
+  const auto bounds = vm::bbox3d::merge_all(vertices.begin(), vertices.end());
+  const auto offset = face.normal() * 0.5;
+  const auto thickness = vm::abs(face.normal()) * 0.25;
+  return vm::bbox3d{bounds.min + offset - thickness, bounds.max + offset + thickness};
+}
+
 const std::string& roomMaterialFor(
   const mdl::BrushFace& face,
   const std::vector<vm::bbox3d>& voids,
   const RoomMaterials& materials)
 {
-  // the face's bounds, moved off the face and given some thickness along its normal
-  const auto vertices = face.vertexPositions();
-  const auto bounds = vm::bbox3d::merge_all(vertices.begin(), vertices.end());
-  const auto offset = face.normal() * 0.5;
-  const auto thickness = vm::abs(face.normal()) * 0.25;
-  const auto front =
-    vm::bbox3d{bounds.min + offset - thickness, bounds.max + offset + thickness};
+  const auto front = faceFront(face);
   if (!std::ranges::any_of(voids, [&](const auto& v) { return boxesOverlap(front, v); }))
   {
     return materials.outside;
@@ -1276,6 +1281,50 @@ std::optional<double> distanceToBrush(
     }
   }
   return nearest;
+}
+
+/**
+ * Opens the group named 'name', closing open groups that don't contain it and opening
+ * the ones around it, since groups open one level at a time. An empty name closes all.
+ */
+std::optional<QString> enterGroup(mdl::Map& map, const QString& name)
+{
+  auto* target = static_cast<mdl::GroupNode*>(nullptr);
+  if (!name.isEmpty())
+  {
+    auto matches = std::vector<mdl::GroupNode*>{};
+    std::ranges::copy_if(
+      allGroupNodes(map), std::back_inserter(matches), [&](const auto* group) {
+        return qs(group->group().name()) == name;
+      });
+    if (matches.empty())
+    {
+      return "No group named '" + name + "'";
+    }
+    if (matches.size() > 1)
+    {
+      return QString{"%1 groups are named '%2'; rename one"}
+        .arg(matches.size())
+        .arg(name);
+    }
+    target = matches.front();
+  }
+  auto path = std::vector<mdl::GroupNode*>{};
+  for (auto* group = target; group; group = group->containingGroup())
+  {
+    path.insert(path.begin(), group);
+  }
+  while (map.editorContext().currentGroup()
+         && std::ranges::find(path, map.editorContext().currentGroup()) == path.end())
+  {
+    mdl::closeGroup(map);
+  }
+  auto next = std::ranges::find(path, map.editorContext().currentGroup());
+  for (next = next == path.end() ? path.begin() : next + 1; next != path.end(); ++next)
+  {
+    mdl::openGroup(map, **next);
+  }
+  return std::nullopt;
 }
 
 bool insideBrush(mdl::Map& map, const vm::vec3d& point)
@@ -1763,16 +1812,19 @@ const std::vector<Tool>& tools()
       "'bounds' selects every group, brush and point entity fully inside the given box, "
       "or partly with 'partly' (inside a closed group, only the group); mode 'group' "
       "selects the groups with the given name; mode 'ids' selects the brushes and "
-      "entities with the ids from list_brushes and list_entities (open a closed group "
-      "first to select what's in it). For those three modes, 'operation' can add them to "
-      "the selection or remove them from it instead of replacing it.",
+      "entities with the ids from list_brushes and list_entities. For those three "
+      "modes, 'operation' can add them to the selection or remove them from it instead "
+      "of replacing it. To select brushes and entities inside a group, name it in "
+      "'inside': it is opened first, however deeply nested, and stays open, so what you "
+      "create next goes into it; 'inside' \"\" returns to the top level.",
       R"({"type":"object","required":["mode"],"properties":{
         "mode":{"type":"string","enum":["all","none","invert","classname","material","bounds","group","ids"]},
         "ids":{"type":"array","items":{"type":"integer"}},
         "value":{"type":"string","description":"Classname, material or group name for those modes"},
         "bounds":{"$ref":"#/$defs/box"},
         "partly":{"type":"boolean","description":"Mode bounds: also what is partly inside the box"},
-        "operation":{"type":"string","enum":["replace","add","remove"],"description":"Modes bounds and group, default replace"}}})",
+        "operation":{"type":"string","enum":["replace","add","remove"],"description":"Modes bounds and group, default replace"},
+        "inside":{"type":"string","description":"Name of the group to select in, opened first; empty for the top level"}}})",
       [](MapWindow& window, const Args& args) {
         auto& map = window.document().map();
         const auto mode = args["mode"].toString();
@@ -1802,6 +1854,13 @@ const std::vector<Tool>& tools()
           operation != "replace" && mode != "bounds" && mode != "group" && mode != "ids")
         {
           return errorResult("'operation' only works with modes bounds, group and ids");
+        }
+        if (args.contains("inside"))
+        {
+          if (const auto error = enterGroup(map, args["inside"].toString()))
+          {
+            return errorResult(*error);
+          }
         }
 
         if (mode == "all")
@@ -1888,7 +1947,8 @@ const std::vector<Tool>& tools()
             if (!map.editorContext().selectable(*node))
             {
               return errorResult(
-                QString{"%1 can't be selected; open its group first"}.arg(nodeId(*node)));
+                QString{"%1 can't be selected; name its group in 'inside'"}.arg(
+                  nodeId(*node)));
             }
           }
           change(nodes);
@@ -1913,7 +1973,12 @@ const std::vector<Tool>& tools()
         {
           return errorResult("Unknown mode: " + mode);
         }
-        return jsonResult(selectionInfo(map));
+        auto result = selectionInfo(map);
+        if (const auto* group = map.editorContext().currentGroup())
+        {
+          result["openGroup"] = qs(group->group().name());
+        }
+        return jsonResult(result);
       },
       Kind::Additive,
     },
@@ -2426,8 +2491,8 @@ const std::vector<Tool>& tools()
       "screenshot",
       "Returns a PNG of the 3D view, to check the result of changes, with the camera it "
       "was taken from. Give 'position' and/or 'target' (a point to look at) to take it "
-      "from there without moving the user's view. render_view gives exact top and side "
-      "plans.",
+      "from there without moving the user's view. It warns when the camera is inside a "
+      "brush or a brush hides the target. render_view gives exact top and side plans.",
       R"({"type":"object","properties":{
         "position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "target":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})",
@@ -2451,6 +2516,33 @@ const std::vector<Tool>& tools()
         }
         auto info = cameraInfo(camera);
         info["fov"] = camera.fov();
+        auto& map = window.document().map();
+        const auto eye = vm::vec3d{camera.position()};
+        auto warnings = QJsonArray{};
+        if (insideBrush(map, eye))
+        {
+          warnings.append(
+            "The camera is inside a brush, so the view shows what lies beyond it; move "
+            "it into open space");
+        }
+        else if (
+          const auto ahead = distanceToBrush(map, eye, vm::vec3d{camera.direction()}))
+        {
+          info["ahead"] = *ahead;
+          const auto target =
+            args.contains("target") ? toVec3(args["target"]) : std::optional<vm::vec3d>{};
+          if (target && *ahead < vm::distance(eye, *target) - 1)
+          {
+            warnings.append(
+              QString{"A brush %1 units in front of the camera hides the "
+                      "target; move the camera to the target's side of it"}
+                .arg(*ahead));
+          }
+        }
+        if (!warnings.isEmpty())
+        {
+          info["warnings"] = warnings;
+        }
         const auto image = view->grabFramebuffer();
         camera.moveTo(position);
         camera.setDirection(direction, up);
@@ -2728,7 +2820,8 @@ const std::vector<Tool>& tools()
       "corridor and this builds floor, ceiling and walls around it. Wall pieces butt "
       "together without overlapping. Voids in the same call that overlap or touch are "
       "connected (the wall between them is left out). Existing brushes are reused as "
-      "walls rather than doubled. A void must not overlap existing brushes unless "
+      "walls rather than doubled, keeping the materials of faces that show in other "
+      "rooms. A void must not overlap existing brushes unless "
       "'carve' is set, which cuts it out of them and opens it into the rooms behind "
       "(wall pieces that would fall inside the air of a group it carves into are left "
       "out). Each void becomes a group named after it. Inner faces get floor/ceiling/"
@@ -2920,7 +3013,25 @@ const std::vector<Tool>& tools()
           carveBrushes(map, hits, voidPointers, materials.walls, errors);
         }
 
-        // existing faces that now face into a void get the inner materials
+        // Existing faces that were hidden until now and face into a void get the inner
+        // materials. A face that already shows in another room keeps its material, even
+        // where part of it now faces into a void too, like a floor running under a door.
+        // A face shows in a room if it faces into a group's bounds, as rooms are groups;
+        // a room's outer faces face out of its bounds.
+        // ponytail: bounds, not air, so a face looking into the notch of an L-shaped room
+        // group counts as showing; test the voids' air if that matters.
+        auto rooms = std::vector<vm::bbox3d>{};
+        for (const auto* group : allGroupNodes(map))
+        {
+          rooms.push_back(group->logicalBounds());
+        }
+        const auto caulk = caulkMaterial(map);
+        const auto hidden = [&](const mdl::BrushFace& face) {
+          const auto front = faceFront(face);
+          return face.materialName() == materials.outside || face.materialName() == caulk
+                 || std::ranges::none_of(
+                   rooms, [&](const auto& room) { return boxesOverlap(front, room); });
+        };
         auto retextured = std::vector<std::pair<mdl::Node*, mdl::NodeContents>>{};
         for (auto* node : structuralBrushNodes(map))
         {
@@ -2935,7 +3046,7 @@ const std::vector<Tool>& tools()
           for (auto& face : brush.faces())
           {
             const auto& material = roomMaterialFor(face, voids, materials);
-            if (&material != &materials.outside && face.materialName() != material)
+            if (&material != &materials.outside && hidden(face))
             {
               face.setMaterialName(material);
               changed = true;
@@ -3562,7 +3673,7 @@ const std::vector<Tool>& tools()
       "group_selection",
       "Groups the selected objects under a name. Groups are saved in the map and label "
       "parts such as rooms; select one with select mode 'group'. Clicking a group "
-      "selects all of it; use open_group to select single brushes inside.",
+      "selects all of it; select with 'inside' to pick single brushes in it.",
       R"({"type":"object","required":["name"],"properties":{"name":{"type":"string"}}})",
       [](MapWindow& window, const Args& args) {
         auto& map = window.document().map();

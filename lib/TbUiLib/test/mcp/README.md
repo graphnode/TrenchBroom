@@ -22,6 +22,7 @@ You need:
 |---|---|---|
 | `generic_smoke.py` | `generic_empty.map` | rooms, shapes, openings, materials, groups, views |
 | `generic_open.py` | `generic_empty.map` | outdoor areas with open sides |
+| `generic_groups_views.py` | `generic_empty.map` | selecting inside groups, screenshot warnings |
 | `starch_build.py` | `starch_empty.map` | a small Starch level with its fill entity |
 | `starch_problems.py` | `starch_empty.map` | problem reports, probe, list_issues, model sizes |
 | `starch_stretch.py` | `starch_edit_base.map` | stretch, selection by box, only new problems, batch names |

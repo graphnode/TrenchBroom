@@ -34,7 +34,7 @@ assert again and again[0]["bounds"] == {"min": [880, 192, 0], "max": [976, 288, 
 call("undo")
 grouped = [b for b in brushes({"min": [641, 209, 1], "max": [655, 319, 255]}) if b.get("group") == "pump_room"][0]
 r = call("select", expect_error=True, mode="ids", ids=[grouped["id"]])
-assert "open its group" in r["content"][0]["text"], r
+assert "name its group in 'inside'" in r["content"][0]["text"], r
 r = call("select", expect_error=True, mode="ids", ids=[999999])
 assert "list them again" in r["content"][0]["text"], r
 

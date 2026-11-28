@@ -72,7 +72,7 @@ review and to keep in step with upstream. Please read them BEFORE starting your 
 
 [TrenchBroom]: https://github.com/TrenchBroom/TrenchBroom
 [TrenchBroom issue tracker]: https://github.com/TrenchBroom/TrenchBroom/issues/
-[this fork's issues]: https://github.com/graphnode/TrenchBroom/issues/
+[this fork's issues]: https://github.com/graphnode/TrenchBroom-MCP/issues/
 
 ## AI-Assisted Contributions
 

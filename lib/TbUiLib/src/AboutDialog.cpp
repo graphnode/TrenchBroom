@@ -40,7 +40,7 @@ void AboutDialog::createGui()
 {
   const auto creditsString = tr(R"(
 A fork of TrenchBroom with an MCP server for AI agents<br />
-github.com/graphnode/TrenchBroom<br />
+github.com/graphnode/TrenchBroom-MCP<br />
 <br />
 TrenchBroom: github.com/TrenchBroom/TrenchBroom<br />
 <br />

@@ -25,6 +25,7 @@ You need:
 | `generic_groups_views.py` | `generic_empty.map` | selecting inside groups, screenshot warnings |
 | `starch_build.py` | `starch_empty.map` | a small Starch level with its fill entity |
 | `starch_problems.py` | `starch_empty.map` | problem reports, probe, list_issues, model sizes |
+| `starch_player.py` | `starch_empty.map` | player heights, crouching, reach (flying and walking) |
 | `starch_stretch.py` | `starch_edit_base.map` | stretch, selection by box, only new problems, batch names |
 | `starch_move_opening.py` | `starch_edit_base.map` | ids, scaling to bounds, move_opening |
 

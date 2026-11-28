@@ -22,6 +22,7 @@ TESTS = {
     "generic_groups_views.py": "generic_empty.map",
     "starch_build.py": "starch_empty.map",
     "starch_problems.py": "starch_empty.map",
+    "starch_player.py": "starch_empty.map",
     "starch_stretch.py": "starch_edit_base.map",
     "starch_move_opening.py": "starch_edit_base.map",
 }

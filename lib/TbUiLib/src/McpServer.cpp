@@ -138,8 +138,14 @@ constexpr auto Instructions =
   "goes into it, so select with 'inside' \"\" when done.\n"
   "Edits report the problems they cause (overlapping brushes, entities stuck in "
   "brushes or each other, too little headroom for the player, editor issues); fix "
-  "them before moving on. probe checks floors, ceilings and whether the player fits "
-  "at given points; list_issues lists the editor's issues for the whole map.";
+  "them before moving on. Notes, such as places the player has to crouch, are only "
+  "for checking against the design. probe checks floors, ceilings and whether the player "
+  "fits "
+  "at given points; list_issues lists the editor's issues for the whole map.\n"
+  "If the player can crouch, or to check walking with reach, the map needs heights the "
+  "game doesn't tell the editor: when get_map_info's player lacks them, take them from "
+  "the game's code or documentation or ask the user, and store them with set_player. "
+  "reach then finds rooms the player can't get to, flying or walking.";
 
 constexpr auto SupportedProtocolVersions = std::array{
   "2025-11-25",
@@ -289,12 +295,68 @@ MapView3D* view3D(MapWindow& window)
   return window.findChild<MapView3D*>();
 }
 
-/** The player's size, from the game's player start if it defines one. */
-QJsonValue playerSize(mdl::Map& map)
+/**
+ * What the editor knows about the player: its size from the game's player start, and
+ * the heights games don't tell the editor, which set_player stores in worldspawn so
+ * that they travel with the map. Keys starting with _tb_ are the editor's own, and
+ * games ignore them.
+ */
+struct PlayerMetrics
+{
+  std::optional<vm::vec3d> size;
+  std::optional<double> crouch, step, jump;
+};
+
+constexpr auto PlayerKeys = std::array{
+  std::pair{"crouchHeight", "_tb_mcp_crouch_height"},
+  std::pair{"stepHeight", "_tb_mcp_step_height"},
+  std::pair{"jumpHeight", "_tb_mcp_jump_height"},
+};
+
+std::optional<double> positiveProperty(const mdl::Entity& entity, const std::string& key)
+{
+  const auto* value = entity.property(key);
+  auto ok = false;
+  const auto number = value ? QString::fromStdString(*value).toDouble(&ok) : 0.0;
+  return ok && number > 0 ? std::optional{number} : std::nullopt;
+}
+
+PlayerMetrics playerMetrics(mdl::Map& map)
 {
   const auto* start = mdl::getPointEntityDefinition(
     map.entityDefinitionManager().definition("info_player_start"));
-  return start ? QJsonValue{toJson(start->bounds.size())} : QJsonValue{};
+  const auto& world = map.worldNode().entity();
+  return {
+    start ? std::optional{vm::vec3d{start->bounds.size()}} : std::nullopt,
+    positiveProperty(world, PlayerKeys[0].second),
+    positiveProperty(world, PlayerKeys[1].second),
+    positiveProperty(world, PlayerKeys[2].second),
+  };
+}
+
+QJsonObject playerJson(const PlayerMetrics& player)
+{
+  auto result = QJsonObject{};
+  if (player.size)
+  {
+    result["size"] = toJson(*player.size);
+  }
+  const auto heights = std::array{player.crouch, player.step, player.jump};
+  for (size_t i = 0; i < heights.size(); ++i)
+  {
+    if (heights[i])
+    {
+      result[PlayerKeys[i].first] = *heights[i];
+    }
+  }
+  return result;
+}
+
+/** The box the player takes up standing at 'feet', lifted off the floor it stands on. */
+vm::bbox3d playerBox(const vm::vec3d& feet, const vm::vec3d& size, const double height)
+{
+  const auto half = vm::vec3d{size.x(), size.y(), 0} / 2.0;
+  return {feet - half + vm::vec3d{0, 0, 0.01}, feet + half + vm::vec3d{0, 0, height}};
 }
 
 QJsonObject cameraInfo(const gl::Camera& camera)
@@ -1094,12 +1156,29 @@ QJsonObject renderView(
   font.setBold(true);
   font.setPixelSize(13);
   painter.setFont(font);
+  const auto metrics = QFontMetricsF{font};
+  auto labels = std::vector<QRectF>{};
   for (const auto* group : allGroupNodes(map))
   {
     if (inRegion(group->logicalBounds()))
     {
-      drawHaloText(
-        painter, toPixel(group->logicalBounds().center()), qs(group->group().name()));
+      const auto name = qs(group->group().name());
+      auto center = toPixel(group->logicalBounds().center());
+      const auto box = [&] {
+        const auto width = metrics.horizontalAdvance(name);
+        return QRectF{
+          center.x() - width / 2,
+          center.y() - metrics.height() / 2,
+          width,
+          metrics.height()};
+      };
+      while (std::ranges::any_of(
+        labels, [&](const auto& label) { return label.intersects(box()); }))
+      {
+        center.ry() += metrics.height();
+      }
+      labels.push_back(box());
+      drawHaloText(painter, center, name);
     }
   }
 
@@ -1345,6 +1424,8 @@ struct Problem
    * such as an issue type, so that it can be recognised after the nodes moved. */
   std::tuple<const void*, const void*, int> key;
   QString text;
+  /** Worth knowing but not wrong, such as a place the player has to crouch. */
+  bool note = false;
 };
 
 std::vector<Problem> findProblems(mdl::Map& map, const std::vector<mdl::Node*>& changed)
@@ -1367,15 +1448,19 @@ std::vector<Problem> findProblems(mdl::Map& map, const std::vector<mdl::Node*>& 
   }
 
   auto reported = std::set<std::tuple<const void*, const void*, int>>{};
-  const auto report =
-    [&](const void* a, const void* b, const int detail, const QString& problem) {
-      const auto [first, second] = std::minmax(a, b);
-      const auto key = std::tuple{first, second, detail};
-      if (reported.insert(key).second)
-      {
-        problems.push_back({key, problem});
-      }
-    };
+  const auto report = [&](
+                        const void* a,
+                        const void* b,
+                        const int detail,
+                        const QString& problem,
+                        const bool note = false) {
+    const auto [first, second] = std::minmax(a, b);
+    const auto key = std::tuple{first, second, detail};
+    if (reported.insert(key).second)
+    {
+      problems.push_back({key, problem, note});
+    }
+  };
   const auto stuck = [&](const mdl::EntityNode& entity, const mdl::BrushNode& brush) {
     report(
       &brush,
@@ -1429,12 +1514,14 @@ std::vector<Problem> findProblems(mdl::Map& map, const std::vector<mdl::Node*>& 
   }
 
   // ponytail: headroom is measured above the centre of each walkable face only
-  if (const auto size = playerSize(map); size.isArray())
+  if (const auto player = playerMetrics(map); player.size)
   {
-    const auto height = size[2].toDouble();
+    // a player that crouches only needs room to crouch, but should hear where it must
+    const auto standing = player.size->z();
+    const auto height = player.crouch.value_or(standing);
     // Faces narrower than this, such as the facets of a pipe, are too small to stand
     // on; a quarter of the player's width still leaves the treads of steep stairs.
-    const auto narrowest = std::min(size[0].toDouble(), size[1].toDouble()) / 4;
+    const auto narrowest = std::min(player.size->x(), player.size->y()) / 4;
     for (const auto* brush : brushes)
     {
       const auto& faces = brush->brush().faces();
@@ -1451,17 +1538,32 @@ std::vector<Problem> findProblems(mdl::Map& map, const std::vector<mdl::Node*>& 
         {
           continue;
         }
-        if (const auto room = distanceToBrush(map, start, vm::vec3d{0, 0, 1});
-            room && *room + 0.01 < height)
+        const auto room = distanceToBrush(map, start, vm::vec3d{0, 0, 1});
+        if (room && *room + 0.01 >= height && *room + 0.01 < standing)
         {
           report(
             brush,
             brush,
             -1 - int(i),
-            QString{"Only %1 units of headroom above %2 (the player is %3 tall)"}
+            QString{"The player has to crouch above %1: %2 units of headroom (it is %3 "
+                    "tall, %4 crouched)"}
+              .arg(pointText(face.center()))
+              .arg(*room + 0.01)
+              .arg(standing)
+              .arg(height),
+            true);
+        }
+        else if (room && *room + 0.01 < height)
+        {
+          report(
+            brush,
+            brush,
+            -1 - int(i),
+            QString{"Only %1 units of headroom above %2 (the player is %3 tall%4)"}
               .arg(*room + 0.01)
               .arg(pointText(face.center()))
-              .arg(height));
+              .arg(player.size->z())
+              .arg(player.crouch ? QString{", %1 crouched"}.arg(*player.crouch) : ""));
         }
       }
     }
@@ -1563,18 +1665,19 @@ public:
     return kdl::vec_sort_and_remove_duplicates(std::move(result));
   }
 
-  /** The problems of the changed nodes that they didn't have before. */
-  QStringList newProblems(mdl::Map& map) const
+  /** The problems and notes of the changed nodes that they didn't have before. */
+  std::pair<QStringList, QStringList> newProblems(mdl::Map& map) const
   {
-    auto result = QStringList{};
+    auto problems = QStringList{};
+    auto notes = QStringList{};
     for (const auto& problem : findProblems(map, nodes(map)))
     {
       if (!m_earlierProblems.contains(problem.key))
       {
-        result.append(problem.text);
+        (problem.note ? notes : problems).append(problem.text);
       }
     }
-    return result;
+    return {problems, notes};
   }
 
 private:
@@ -1609,6 +1712,7 @@ struct Tool
 };
 
 const Tool* findTool(const QString& name);
+QString unknownArgumentError(const Tool& tool, const Args& args);
 
 const std::vector<Tool>& tools()
 {
@@ -1660,7 +1764,7 @@ const std::vector<Tool>& tools()
           {"currentMaterial", qs(map.currentMaterialName())},
           {"worldspawn", properties(map.worldNode().entity())},
           {"worldspawnDescription", worldspawnDescription},
-          {"playerSize", playerSize(map)},
+          {"player", playerJson(playerMetrics(map))},
           {"brushEntities", brushEntities},
           {"entityCount", qsizetype(allEntityNodes(map).size())},
           {"brushCount", qsizetype(allBrushNodes(map).size())},
@@ -2492,7 +2596,8 @@ const std::vector<Tool>& tools()
       "Returns a PNG of the 3D view, to check the result of changes, with the camera it "
       "was taken from. Give 'position' and/or 'target' (a point to look at) to take it "
       "from there without moving the user's view. It warns when the camera is inside a "
-      "brush or a brush hides the target. render_view gives exact top and side plans.",
+      "brush or a brush hides the target; 'ahead' is how far the camera looks before it "
+      "meets a brush. render_view gives exact top and side plans.",
       R"({"type":"object","properties":{
         "position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
         "target":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}})",
@@ -2557,7 +2662,8 @@ const std::vector<Tool>& tools()
       "Reports what is at each point: the brushes and entities containing it, the floor "
       "below and ceiling above (the nearest world brush surfaces straight down and up) "
       "with the headroom between them, and whether the player fits standing on that "
-      "floor, clear of world brushes. 'entitiesInTheWay' lists entities whose models "
+      "floor, clear of world brushes, or only crouching if set_player gave a crouched "
+      "height. 'entitiesInTheWay' lists entities whose models "
       "take up the player's space there: whether they block depends on the game (a "
       "prop may, a door in its doorway is expected). Use it to check heights, headroom, "
       "doorways and where things can stand.",
@@ -2570,7 +2676,7 @@ const std::vector<Tool>& tools()
         {
           return errorResult("Need 1 to 64 'points'");
         }
-        const auto size = playerSize(map);
+        const auto player = playerMetrics(map);
         auto results = QJsonArray{};
         for (const auto& value : pointArray)
         {
@@ -2612,12 +2718,12 @@ const std::vector<Tool>& tools()
           {
             result["headroom"] = *below + *above;
           }
-          if (below && size.isArray())
+          if (below && player.size)
           {
-            const auto half = vm::vec3d{size[0].toDouble(), size[1].toDouble(), 0} / 2.0;
+            const auto half = vm::vec3d{player.size->x(), player.size->y(), 0} / 2.0;
             const auto feet = vm::vec3d{point->x(), point->y(), point->z() - *below};
             const auto box =
-              vm::bbox3d{feet - half, feet + half + vm::vec3d{0, 0, size[2].toDouble()}};
+              vm::bbox3d{feet - half, feet + half + vm::vec3d{0, 0, player.size->z()}};
             auto blocked = QJsonArray{};
             for (const auto* node : structuralBrushNodes(map))
             {
@@ -2631,6 +2737,14 @@ const std::vector<Tool>& tools()
             if (!blocked.isEmpty())
             {
               result["blockedBy"] = blocked;
+              if (player.crouch)
+              {
+                const auto low = playerBox(feet, *player.size, *player.crouch);
+                result["crouchFits"] =
+                  std::ranges::none_of(structuralBrushNodes(map), [&](const auto* node) {
+                    return brushOverlapsBox(map, node->brush(), low);
+                  });
+              }
             }
             // Whether an entity blocks the player depends on the game: a prop may, a
             // door in its doorway is expected. So they are listed, not counted.
@@ -2653,6 +2767,404 @@ const std::vector<Tool>& tools()
           results.append(result);
         }
         return jsonResult({{"points", results}});
+      },
+      Kind::ReadOnly,
+    },
+    {
+      "set_player",
+      "Stores the player's heights that the game doesn't tell the editor in the map's "
+      "worldspawn, under keys starting with _tb_ that games ignore: the height it "
+      "crouches to, the highest step it walks up and the highest ledge it jumps onto. "
+      "Problem reports, probe and reach use them. Take them from the game's code or "
+      "documentation, or ask the user; never guess. 0 removes one.",
+      R"({"type":"object","properties":{
+        "crouchHeight":{"type":"number","description":"Height when crouched; leave out if the player can't crouch"},
+        "stepHeight":{"type":"number","description":"Highest step the player walks up"},
+        "jumpHeight":{"type":"number","description":"Highest ledge the player can jump onto"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        auto entity = map.worldNode().entity();
+        auto changed = false;
+        for (const auto& [name, key] : PlayerKeys)
+        {
+          if (!args.contains(name))
+          {
+            continue;
+          }
+          const auto value = args[name].toDouble(-1);
+          if (value < 0)
+          {
+            return errorResult(
+              QString{"'%1' must be a number, 0 to remove it"}.arg(name));
+          }
+          value == 0
+            ? entity.removeProperty(key)
+            : entity.addOrUpdateProperty(key, QString::number(value).toStdString());
+          changed = true;
+        }
+        if (!changed)
+        {
+          return errorResult("Give crouchHeight, stepHeight or jumpHeight");
+        }
+        mdl::updateNodeContents(
+          map, "Set Player", {{&map.worldNode(), mdl::NodeContents{std::move(entity)}}});
+        return jsonResult(playerJson(playerMetrics(map)));
+      },
+      Kind::Additive,
+    },
+    {
+      "reach",
+      "Finds where the player can get to from the player start, or from 'from', and "
+      "which rooms (groups) and 'points' it can't reach. Mode fly moves the player in "
+      "any direction where it fits, for games where it flies, swims or digs; walk keeps "
+      "it on floors, stepping up to the step height, jumping up to the jump height and "
+      "dropping any distance (set_player stores those heights). Only world brushes "
+      "block, so check doors and other brush entities yourself. The player is as tall as "
+      "its crouched height if set_player gave one. It tries places 'cell' units apart, "
+      "default 16, so a gap barely wider than the player may be missed. A room's "
+      "reachedShare is the share of the places where the player fits in it that were "
+      "reached. Walking, the tops of crates, ledges and platforms too high to climb "
+      "count as unreached too, so below 1 only means something to check against the "
+      "design: whether a part of the room meant to be entered is cut off.",
+      R"({"type":"object","required":["mode"],"properties":{
+        "mode":{"type":"string","enum":["fly","walk"]},
+        "from":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Where the player starts; default the player start"},
+        "points":{"type":"array","maxItems":64,"items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"description":"Points to check besides the rooms"},
+        "cell":{"type":"number","description":"Distance between the places tried, default 16"}}})",
+      [](MapWindow& window, const Args& args) {
+        auto& map = window.document().map();
+        const auto mode = args["mode"].toString();
+        if (mode != "fly" && mode != "walk")
+        {
+          return errorResult("'mode' must be fly or walk");
+        }
+        const auto player = playerMetrics(map);
+        if (!player.size)
+        {
+          return errorResult(
+            "The game defines no player start, so the player's size is unknown");
+        }
+        if (mode == "walk" && !player.step)
+        {
+          return errorResult(
+            "walk needs the player's step height: store it with set_player, taking it "
+            "from the game's code or documentation, or asking the user");
+        }
+        const auto height = player.crouch.value_or(player.size->z());
+        const auto climb = std::max(player.step.value_or(0), player.jump.value_or(0));
+        const auto cell = args["cell"].toDouble(16);
+        if (cell < 1)
+        {
+          return errorResult("'cell' must be at least 1");
+        }
+
+        auto solids = std::vector<const mdl::BrushNode*>{};
+        auto extent = std::optional<vm::bbox3d>{};
+        for (const auto* node : structuralBrushNodes(map))
+        {
+          solids.push_back(node);
+          extent =
+            extent ? vm::merge(*extent, node->logicalBounds()) : node->logicalBounds();
+        }
+        if (!extent)
+        {
+          return errorResult("The map has no world brushes");
+        }
+        const auto domain = extent->expand(std::max(player.size->z(), cell) + cell);
+        // ponytail: brush face planes only, without edge-edge tests, so a box near a
+        // slanted edge can count as blocked though it isn't; exact for box brushes
+        const auto blocked = [&](const vm::bbox3d& box) {
+          return std::ranges::any_of(solids, [&](const auto* node) {
+            if (!boxesOverlap(node->logicalBounds(), box))
+            {
+              return false;
+            }
+            return std::ranges::none_of(node->brush().faces(), [&](const auto& face) {
+              const auto& normal = face.boundary().normal;
+              const auto corner = vm::vec3d{
+                normal.x() > 0 ? box.min.x() : box.max.x(),
+                normal.y() > 0 ? box.min.y() : box.max.y(),
+                normal.z() > 0 ? box.min.z() : box.max.z()};
+              return face.boundary().point_distance(corner) >= -0.01;
+            });
+          });
+        };
+        const auto fits = [&](const vm::vec3d& feet) {
+          return domain.contains(feet) && !blocked(playerBox(feet, *player.size, height));
+        };
+        const auto floorBelow = [&](const vm::vec3d& point) {
+          auto nearest = std::optional<double>{};
+          const auto ray = vm::ray3d{point, vm::vec3d{0, 0, -1}};
+          for (const auto* node : solids)
+          {
+            const auto& bounds = node->logicalBounds();
+            if (
+              point.x() < bounds.min.x() || point.x() > bounds.max.x()
+              || point.y() < bounds.min.y() || point.y() > bounds.max.y()
+              || bounds.min.z() > point.z())
+            {
+              continue;
+            }
+            for (const auto& face : node->brush().faces())
+            {
+              if (const auto distance = face.intersectWithRay(ray))
+              {
+                nearest = nearest ? std::min(*nearest, *distance) : *distance;
+              }
+            }
+          }
+          return nearest ? std::optional{point.z() - *nearest} : std::nullopt;
+        };
+        // the player rests on the highest floor anywhere under it, such as the edge of
+        // a step it is about to walk onto
+        const auto floorUnder = [&](const vm::vec3d& point) {
+          const auto x = player.size->x() / 2 - 0.01;
+          const auto y = player.size->y() / 2 - 0.01;
+          auto highest = std::optional<double>{};
+          for (const auto& corner : std::array<vm::vec3d, 5>{
+                 {{0, 0, 0}, {-x, -y, 0}, {x, -y, 0}, {-x, y, 0}, {x, y, 0}}})
+          {
+            if (const auto floor = floorBelow(point + corner))
+            {
+              highest = highest ? std::max(*highest, *floor) : *floor;
+            }
+          }
+          return highest;
+        };
+        const auto solidAt = [&](const vm::vec3d& point) {
+          return std::ranges::any_of(solids, [&](const auto* node) {
+            return node->logicalBounds().contains(point)
+                   && node->brush().containsPoint(point);
+          });
+        };
+
+        auto start =
+          args.contains("from") ? toVec3(args["from"]) : std::optional<vm::vec3d>{};
+        if (args.contains("from") && !start)
+        {
+          return errorResult("'from' must be [x,y,z]");
+        }
+        if (!start)
+        {
+          for (const auto* node : pointEntityNodes(map))
+          {
+            if (node->entity().classname() == "info_player_start")
+            {
+              start = node->entity().origin();
+              break;
+            }
+          }
+        }
+        if (!start)
+        {
+          return errorResult("The map has no info_player_start; give 'from'");
+        }
+        // stand the player on the floor under the start, if there is one close by
+        auto feet = *start;
+        if (const auto floor = floorUnder(*start + vm::vec3d{0, 0, 0.01});
+            floor && start->z() - *floor <= player.size->z())
+        {
+          feet = vm::vec3d{start->x(), start->y(), *floor};
+        }
+        if (!fits(feet))
+        {
+          return errorResult(
+            "The player doesn't fit at " + pointText(feet)
+            + ", inside or too close to a brush; "
+            + (args.contains("from") ? "move 'from' into open space" : "move the info_player_start, or give 'from'"));
+        }
+
+        // places on a grid through the start, by their indices from the domain's corner
+        const auto offset = vm::vec3d{
+          std::floor((feet.x() - domain.min.x()) / cell),
+          std::floor((feet.y() - domain.min.y()) / cell),
+          std::floor((feet.z() - domain.min.z()) / cell)};
+        const auto origin = feet - offset * cell;
+        const auto counts = vm::vec<qint64, 3>{
+          qint64((domain.max.x() - origin.x()) / cell) + 1,
+          qint64((domain.max.y() - origin.y()) / cell) + 1,
+          qint64((domain.max.z() - origin.z()) / cell) + 1};
+        constexpr auto MaxPlaces = qint64{4'000'000};
+        if (counts.x() * counts.y() * (mode == "fly" ? counts.z() : 1) > MaxPlaces)
+        {
+          return errorResult(
+            "The map is too big to search at this 'cell'; pass a larger one");
+        }
+        const auto at = [&](const qint64 i, const qint64 j) {
+          return vm::vec3d{
+            origin.x() + double(i) * cell, origin.y() + double(j) * cell, 0};
+        };
+
+        auto reached = std::vector<vm::vec3d>{};
+        if (mode == "fly")
+        {
+          auto seen = std::vector<bool>(size_t(counts.x() * counts.y() * counts.z()));
+          const auto index = [&](const qint64 i, const qint64 j, const qint64 k) {
+            return size_t((k * counts.y() + j) * counts.x() + i);
+          };
+          auto queue = std::deque<std::array<qint64, 3>>{};
+          const auto first =
+            std::array{qint64(offset.x()), qint64(offset.y()), qint64(offset.z())};
+          seen[index(first[0], first[1], first[2])] = true;
+          queue.push_back(first);
+          while (!queue.empty())
+          {
+            const auto [i, j, k] = queue.front();
+            queue.pop_front();
+            const auto here = at(i, j) + vm::vec3d{0, 0, origin.z() + double(k) * cell};
+            reached.push_back(here);
+            for (const auto& [di, dj, dk] : std::array<std::array<qint64, 3>, 6>{
+                   {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}})
+            {
+              const auto ni = i + di, nj = j + dj, nk = k + dk;
+              if (
+                ni < 0 || nj < 0 || nk < 0 || ni >= counts.x() || nj >= counts.y()
+                || nk >= counts.z() || seen[index(ni, nj, nk)])
+              {
+                continue;
+              }
+              seen[index(ni, nj, nk)] = true;
+              if (fits(at(ni, nj) + vm::vec3d{0, 0, origin.z() + double(nk) * cell}))
+              {
+                queue.push_back({ni, nj, nk});
+              }
+            }
+          }
+        }
+        else
+        {
+          // a place is a column and the height of the floor the player stands on there
+          auto seen = std::set<std::tuple<qint64, qint64, qint64>>{};
+          auto queue = std::deque<std::tuple<qint64, qint64, double>>{};
+          const auto key = [](const qint64 i, const qint64 j, const double z) {
+            return std::tuple{i, j, qint64(std::round(z * 8))};
+          };
+          seen.insert(key(qint64(offset.x()), qint64(offset.y()), feet.z()));
+          queue.emplace_back(qint64(offset.x()), qint64(offset.y()), feet.z());
+          while (!queue.empty() && qint64(seen.size()) < MaxPlaces)
+          {
+            const auto [i, j, z] = queue.front();
+            queue.pop_front();
+            const auto here = at(i, j) + vm::vec3d{0, 0, z};
+            reached.push_back(here);
+            for (const auto& [di, dj] :
+                 std::array<std::array<qint64, 2>, 4>{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}})
+            {
+              const auto ni = i + di, nj = j + dj;
+              const auto column = at(ni, nj);
+              // look for a floor no higher than the player can climb, from below any
+              // brush in the way above that height
+              auto top = column + vm::vec3d{0, 0, z + climb + 0.01};
+              if (solidAt(top))
+              {
+                top = column + vm::vec3d{0, 0, z + 0.01};
+              }
+              const auto floor = floorUnder(top);
+              if (!floor || *floor < domain.min.z() || *floor - z > climb + 0.01)
+              {
+                continue;
+              }
+              const auto next = column + vm::vec3d{0, 0, *floor};
+              // climbing up happens where the player stands, so it must fit there higher
+              if (
+                seen.contains(key(ni, nj, *floor)) || !fits(next)
+                || (*floor > z && !fits(vm::vec3d{here.x(), here.y(), *floor})))
+              {
+                continue;
+              }
+              seen.insert(key(ni, nj, *floor));
+              queue.emplace_back(ni, nj, *floor);
+            }
+          }
+        }
+
+        const auto near = [&](const vm::vec3d& point) {
+          return std::ranges::any_of(reached, [&](const auto& place) {
+            return vm::bbox3d{
+              place - vm::vec3d{cell, cell, cell},
+              place + vm::vec3d{cell, cell, height + cell}}
+              .contains(point);
+          });
+        };
+        // the places in a room the search could reach, found the way the search does
+        const auto openPlaces = [&](const vm::bbox3d& bounds) {
+          const auto first = [&](const size_t axis) {
+            return qint64(std::ceil((bounds.min[axis] - origin[axis]) / cell));
+          };
+          const auto last = [&](const size_t axis) {
+            return qint64(std::floor((bounds.max[axis] - origin[axis]) / cell));
+          };
+          auto places = std::set<std::tuple<qint64, qint64, qint64>>{};
+          for (auto i = first(0); i <= last(0); ++i)
+          {
+            for (auto j = first(1); j <= last(1); ++j)
+            {
+              for (auto k = first(2); k <= last(2); ++k)
+              {
+                auto place = at(i, j) + vm::vec3d{0, 0, origin.z() + double(k) * cell};
+                if (mode == "walk")
+                {
+                  const auto floor = floorUnder(place + vm::vec3d{0, 0, 0.01});
+                  if (!floor)
+                  {
+                    continue;
+                  }
+                  place[2] = *floor;
+                }
+                if (bounds.contains(place + vm::vec3d{0, 0, 1}) && fits(place))
+                {
+                  places.emplace(i, j, qint64(std::round(place.z() * 8)));
+                }
+              }
+            }
+          }
+          return places.size();
+        };
+        auto rooms = QJsonArray{};
+        auto unreachable = QJsonArray{};
+        for (const auto* group : allGroupNodes(map))
+        {
+          const auto& bounds = group->logicalBounds();
+          const auto inRoom = std::ranges::count_if(reached, [&](const auto& place) {
+            return bounds.contains(place + vm::vec3d{0, 0, 1});
+          });
+          const auto name = qs(group->group().name());
+          auto room = QJsonObject{{"name", name}, {"reachable", inRoom > 0}};
+          if (const auto open = openPlaces(bounds); inRoom > 0 && open > 0)
+          {
+            room["reachedShare"] =
+              std::round(std::min(1.0, double(inRoom) / double(open)) * 100) / 100;
+          }
+          rooms.append(room);
+          if (inRoom == 0)
+          {
+            unreachable.append(name);
+          }
+        }
+        auto points = QJsonArray{};
+        for (const auto& value : args["points"].toArray())
+        {
+          const auto point = toVec3(value);
+          if (!point)
+          {
+            return errorResult("Each point must be [x,y,z]");
+          }
+          points.append(
+            QJsonObject{{"point", toJson(*point)}, {"reachable", near(*point)}});
+        }
+        auto result = QJsonObject{
+          {"mode", mode},
+          {"from", toJson(feet)},
+          {"playerHeight", height},
+          {"places", qsizetype(reached.size())},
+          {"rooms", rooms},
+          {"unreachableRooms", unreachable},
+        };
+        if (!points.isEmpty())
+        {
+          result["points"] = points;
+        }
+        return jsonResult(result);
       },
       Kind::ReadOnly,
     },
@@ -3785,7 +4297,13 @@ const std::vector<Tool>& tools()
             return errorResult(
               QString{"calls[%1]: '%2' cannot be used in a batch"}.arg(i).arg(name));
           }
-          const auto result = tool->call(window, calls[i]["arguments"].toObject());
+          const auto arguments = calls[i]["arguments"].toObject();
+          if (const auto error = unknownArgumentError(*tool, arguments); !error.isEmpty())
+          {
+            transaction.cancel();
+            return errorResult(QString{"calls[%1]: %2"}.arg(i).arg(error));
+          }
+          const auto result = tool->call(window, arguments);
           if (result["isError"].toBool())
           {
             transaction.cancel();
@@ -3854,6 +4372,63 @@ QJsonObject withDefs(QJsonObject schema)
      }},
   };
   return schema;
+}
+
+/**
+ * Finds the first argument that the schema doesn't know, so that a misplaced one (such as
+ * a room's field given to the whole call) is an error instead of being ignored.
+ */
+QString unknownArgument(
+  const QJsonValue& value,
+  QJsonObject schema,
+  const QJsonObject& defs,
+  const QString& path)
+{
+  if (const auto ref = schema["$ref"].toString(); ref.startsWith("#/$defs/"))
+  {
+    schema = defs[ref.mid(8)].toObject();
+  }
+  if (value.isArray() && schema.contains("items"))
+  {
+    const auto items = value.toArray();
+    for (qsizetype i = 0; i < items.size(); ++i)
+    {
+      const auto found = unknownArgument(
+        items[i], schema["items"].toObject(), defs, QString{"%1[%2]"}.arg(path).arg(i));
+      if (!found.isEmpty())
+      {
+        return found;
+      }
+    }
+  }
+  else if (value.isObject() && schema.contains("properties"))
+  {
+    const auto properties = schema["properties"].toObject();
+    const auto object = value.toObject();
+    for (auto it = object.begin(); it != object.end(); ++it)
+    {
+      const auto name = path.isEmpty() ? it.key() : path + "." + it.key();
+      if (!properties.contains(it.key()))
+      {
+        return QString{"unknown argument '%1'; the arguments there are %2"}.arg(name).arg(
+          properties.keys().join(", "));
+      }
+      const auto found =
+        unknownArgument(it.value(), properties[it.key()].toObject(), defs, name);
+      if (!found.isEmpty())
+      {
+        return found;
+      }
+    }
+  }
+  return {};
+}
+
+QString unknownArgumentError(const Tool& tool, const Args& args)
+{
+  const auto schema = withDefs(QJsonDocument::fromJson(tool.inputSchema).object());
+  const auto found = unknownArgument(args, schema, schema["$defs"].toObject(), {});
+  return found.isEmpty() ? QString{} : QString{"%1: %2"}.arg(tool.name).arg(found);
 }
 
 QJsonArray toolList()
@@ -3928,16 +4503,22 @@ QJsonObject callTool(AppController& appController, const QJsonObject& params)
       "shortly");
   }
 
+  const auto arguments = params["arguments"].toObject();
+  if (const auto error = unknownArgumentError(*tool, arguments); !error.isEmpty())
+  {
+    return errorResult(error);
+  }
+
   try
   {
     auto& map = window->document().map();
     if (tool->kind == Kind::ReadOnly)
     {
       waitForResources(map);
-      return tool->call(*window, params["arguments"].toObject());
+      return tool->call(*window, arguments);
     }
     const auto changed = ChangedNodes{map};
-    auto result = tool->call(*window, params["arguments"].toObject());
+    auto result = tool->call(*window, arguments);
     if (result["isError"].toBool())
     {
       return result;
@@ -3945,17 +4526,29 @@ QJsonObject callTool(AppController& appController, const QJsonObject& params)
     waitForResources(map);
     // capped so that a broken map doesn't flood the reply
     constexpr auto maxProblems = 20;
-    auto problems = changed.newProblems(map);
-    if (!problems.isEmpty())
-    {
-      const auto total = problems.size();
-      problems = problems.mid(0, maxProblems);
+    const auto capped = [&](QStringList list) {
+      const auto total = list.size();
+      list = list.mid(0, maxProblems);
       if (total > maxProblems)
       {
-        problems.append(QString{"... and %1 more"}.arg(total - maxProblems));
+        list.append(QString{"... and %1 more"}.arg(total - maxProblems));
       }
+      return QJsonArray::fromStringList(list);
+    };
+    const auto [problems, notes] = changed.newProblems(map);
+    auto report = QJsonObject{};
+    if (!problems.isEmpty())
+    {
+      report["problems"] = capped(problems);
+    }
+    if (!notes.isEmpty())
+    {
+      report["notes"] = capped(notes);
+    }
+    if (!report.isEmpty())
+    {
       auto content = result["content"].toArray();
-      content.append(jsonContent({{"problems", QJsonArray::fromStringList(problems)}}));
+      content.append(jsonContent(report));
       result["content"] = content;
     }
     return result;

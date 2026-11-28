@@ -9,7 +9,7 @@ init = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "
 assert "Quake" not in init["instructions"] and "fill" in init["instructions"]
 info = data(call("get_map_info"))
 assert info["game"] == "Starch", info["game"]
-assert info["playerSize"] == [38, 38, 115], info["playerSize"]
+assert info["player"]["size"] == [38, 38, 115], info["player"]
 materials = {m["name"] for m in data(call("list_materials"))["materials"]}
 assert {"concrete_wall", "concrete_floor", "concrete_ceiling", "dug"} <= materials, materials
 
